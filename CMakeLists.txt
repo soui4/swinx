@@ -95,18 +95,73 @@ else()
 include(linux.cmake)
 endif()
 
+# ---- 全局句柄表：进程内表 vs 共享内存表 --------------------------------------
+# 置 ON 时 GLobalHandleTable 使用进程内堆表，不再创建命名共享内存/锁文件，
+# 也不会与同机其它程序的命名对象相互干扰；置 OFF 时通过共享内存表提供跨进程
+# 共享语义（CreateEvent/CreateMutex/CreateSemaphore/CreateFileMapping）。
+#
+# 默认按平台选择：wasm / FreeRTOS 是单进程平台；iOS / Android / OHOS 的沙箱不
+# 提供可用的跨进程共享内存与文件锁语义，直接使用进程内表。macOS 虽然不支持
+# 通过 HWND 跨进程 SendMessage/PostMessage，但命名事件/互斥量/信号量仍可借助
+# 共享内存句柄表跨进程同步，因此 macOS 与桌面 Linux 一样默认使用共享内存表。
+# 其它平台默认 OFF，可按需显式开启：
+#   -DSWINX_LOCAL_HANDLE_TABLE=ON
+set(_swinx_local_handle_default OFF)
+if(EMSCRIPTEN OR SOUI_PLATFORM MATCHES "wasm|freertos"
+   OR CMAKE_SYSTEM_NAME MATCHES "OHOS|OpenHarmony|HarmonyOS|Android|iOS")
+    set(_swinx_local_handle_default ON)
+endif()
+option(SWINX_LOCAL_HANDLE_TABLE
+    "swinx 全局句柄表使用进程内表（不通过共享内存跨进程共享）"
+    ${_swinx_local_handle_default})
+if(SWINX_LOCAL_HANDLE_TABLE)
+    target_compile_definitions(swinx PUBLIC SWINX_LOCAL_HANDLE_TABLE=1)
+else()
+    target_compile_definitions(swinx PUBLIC SWINX_LOCAL_HANDLE_TABLE=0)
+endif()
+message(STATUS "SWINX_LOCAL_HANDLE_TABLE=${SWINX_LOCAL_HANDLE_TABLE}")
+
+# ---- 命名 IPC 资源命名空间 ----------------------------------------------------
+# 全局句柄表的共享内存段、命名同步对象的 FIFO、命名文件映射段以及 fcntl 锁文件
+# 都由这一命名空间派生：同一份构建产生的多个进程共享同一批名字，另一次独立构建
+# （换机器、换目录、重新 configure）不会命中同一批名字，避免不同开发者 / 不同
+# 版本的 soui 互相干扰，也避免同一台机器上的新旧版本争用同一段共享内存。
+#
+# 留空时在首次 configure 生成随机标识并写入缓存，同一构建目录重复 configure 保持
+# 不变；显式指定可让多份构建互通（例如主程序与单独编译的插件需要共享命名对象）：
+#   -DSWINX_IPC_NAMESPACE=myapp
+set(SWINX_IPC_NAMESPACE "" CACHE STRING
+    "swinx 命名 IPC 资源命名空间（留空 = 配置时生成随机标识，不同构建互不共享）")
+if("${SWINX_IPC_NAMESPACE}" STREQUAL "")
+    string(RANDOM LENGTH 12 ALPHABET "0123456789abcdef" _swinx_ipc_ns_rand)
+    set(SWINX_IPC_NAMESPACE "soui-${_swinx_ipc_ns_rand}" CACHE STRING
+        "swinx 命名 IPC 资源命名空间（留空 = 配置时生成随机标识，不同构建互不共享）" FORCE)
+endif()
+if(NOT "${SWINX_IPC_NAMESPACE}" MATCHES "^[A-Za-z0-9_.-]+$")
+    message(FATAL_ERROR
+        "SWINX_IPC_NAMESPACE 只能包含字母、数字、'_'、'.'、'-'，当前值：${SWINX_IPC_NAMESPACE}")
+endif()
+string(LENGTH "${SWINX_IPC_NAMESPACE}" _swinx_ipc_ns_len)
+if(_swinx_ipc_ns_len GREATER 48)
+    message(FATAL_ERROR
+        "SWINX_IPC_NAMESPACE 长度不能超过 48（句柄表内的 FIFO / 共享段名字段为定长缓冲区），当前长度：${_swinx_ipc_ns_len}")
+endif()
+target_compile_definitions(swinx PUBLIC "SWINX_IPC_NAMESPACE=\"${SWINX_IPC_NAMESPACE}\"")
+message(STATUS "SWINX_IPC_NAMESPACE=${SWINX_IPC_NAMESPACE}")
+
 # ---- 全局句柄表槽位数（可选覆盖） ------------------------------------------
 # swinx 的全局句柄表（src/platform/posix/sysobjs.cpp 的 GLobalHandleTable）在源码里
-# 有两个平台默认值：单进程平台（wasm / FreeRTOS）4096 槽，桌面 65535 槽
-# （见 src/sharedmem.h 的 SWINX_HANDLE_TABLE_SIZE）。这里给出构建期覆盖入口：
+# 有两个平台默认值：进程内表（wasm / FreeRTOS / iOS / Android / OHOS）64 槽，共享内存表
+# （macOS / 桌面 Linux）65535 槽（见 src/sharedmem.h 的 SWINX_HANDLE_TABLE_SIZE）。
+# 这里给出构建期覆盖入口：
 #
 #   -DSWINX_HANDLE_TABLE_SIZE=2048
 #
-# 该数字直接等于一块内存：wasm 下每槽 sizeof(HandleData) = 1152B，4096 槽约 4.7MB、
+# 该数字直接等于一块内存：wasm 下每槽 sizeof(HandleData) = 1152B，64 槽约 72KB、
 # 65535 槽约 72MB（这就是 wasm-demo 之前凭空多占的内存）。不传时完全不定义该宏，
 # 走源码里的内置默认值。
 set(SWINX_HANDLE_TABLE_SIZE "" CACHE STRING
-    "swinx 全局句柄表槽位数（留空 = 平台默认：wasm/FreeRTOS 4096，桌面 65535）")
+    "swinx 全局句柄表槽位数（留空 = 平台默认：进程内表 64，共享内存表 65535）")
 if(NOT "${SWINX_HANDLE_TABLE_SIZE}" STREQUAL "")
     if(NOT "${SWINX_HANDLE_TABLE_SIZE}" MATCHES "^[1-9][0-9]*$")
         message(FATAL_ERROR

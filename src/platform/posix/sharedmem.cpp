@@ -207,8 +207,8 @@ SharedMemory::~SharedMemory()
 #else
         shm_unlink(m_name.c_str());
         // Note: the rwlock backing this SharedMemory is now a POSIX fcntl
-        // record lock on a per-platform lock file (lockDir()/soui_flock_*.lock
-        // in sharedmem.h; Android/OHOS -> /data/local/tmp, others -> /tmp). We
+        // record lock on a per-build lock file (/tmp/<SWINX_IPC_NAMESPACE>-flock-*.lock,
+        // see sharedmem.h). We
         // deliberately do NOT unlink that lock file here: fcntl locks are
         // tied to the open file description and released when this fd (and
         // any other holder's fd) closes. Unlinking the path while another

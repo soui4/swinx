@@ -491,6 +491,8 @@ static GLobalHandleTable s_globalHandleTable(kGlobalShareMemName,
                                              kKey_SharedMem);
 ```
 
+> 从 2026-11 起，iOS / Android / OHOS / wasm / FreeRTOS 默认把这张表换成进程内表（不再构造 `SharedMemory`）；macOS 与桌面 Linux 仍使用共享内存表——macOS 不支持通过 HWND 跨进程 `SendMessage`/`PostMessage`，但命名事件 / 互斥量 / 信号量仍可借助这张表跨进程同步。槽位数、跨进程语义与配置方式见《swinx-命名句柄表说明》。共享段、锁文件、FIFO 与命名文件映射的名字还带构建期命名空间（CMake 选项 `SWINX_IPC_NAMESPACE`），同一份构建的进程互通，不同构建互不命中。
+
 ### 5.2 命名对象基类
 
 ```cpp

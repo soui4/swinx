@@ -32,6 +32,14 @@
 #include <string.h>
 #include <stdio.h>
 #endif
+// 命名 IPC 资源（全局句柄表共享内存段 / 命名同步对象 FIFO / 命名文件映射段 /
+// fcntl 锁文件）的命名空间，由构建系统注入（swinx/CMakeLists.txt 的
+// SWINX_IPC_NAMESPACE）：同一份构建的进程共享，不同构建互不命中。
+// 非 CMake 构建未注入时沿用 "soui"，保持历史行为。
+#ifndef SWINX_IPC_NAMESPACE
+#define SWINX_IPC_NAMESPACE "soui"
+#endif
+
 namespace swinx{
 struct ISemRwLock
 {
@@ -250,9 +258,9 @@ class TSemRwLock : public ISemRwLock {
 // 桌面端实现：以 fcntl POSIX 记录锁实现跨进程互斥。
 //
 // key / name 语义：
-//   - init(uint32_t key)：锁文件名 = /tmp/soui_flock_key_<key十进制>.lock
+//   - init(uint32_t key)：锁文件名 = /tmp/<SWINX_IPC_NAMESPACE>-flock-key-<key>.lock
 //     （GlobalMutex : TSemRwLock<1> 使用）。key 为纯数字，天然文件名安全。
-//   - init(const char* name)：锁文件名 = /tmp/soui_flock_<净化名>.lock
+//   - init(const char* name)：锁文件名 = /tmp/<SWINX_IPC_NAMESPACE>-flock-<净化名>.lock
 //     （SharedMemory 使用）。name 中的非 [A-Za-z0-9_-] 字符统一替换为 '_'，
 //     杜绝路径穿越。
 //   同一命名对象跨进程计算出的 key/name 一致，从而 open 同一锁文件并通过 fcntl
@@ -274,7 +282,7 @@ class TSemRwLock : public ISemRwLock {
     std::string m_lockPath;
     FlockGateState *m_gate;
 
-    // 共享内存名形如 "/share_soui_..."；剥离路径分隔符等非法文件名字符。
+    // 共享内存名形如 "/<SWINX_IPC_NAMESPACE>-gtable"；剥离路径分隔符等非法文件名字符。
     static std::string sanitizeName(const char *name)
     {
         std::string s = name ? name : "default";
@@ -334,7 +342,7 @@ class TSemRwLock : public ISemRwLock {
         m_key = _key;
         char keybuf[32];
         snprintf(keybuf, sizeof(keybuf), "%u", (unsigned)_key);
-        m_lockPath = std::string("/tmp/") + "soui_flock_key_" + keybuf + ".lock";
+        m_lockPath = std::string("/tmp/") + SWINX_IPC_NAMESPACE + "-flock-key-" + keybuf + ".lock";
         // O_RDWR 让单一 fd 可同时取读(F_RDLCK)/写(F_WRLCK)锁；历史残留文件
         // 无害，因为 fcntl 记录锁不跨进程退出残留。
         m_fd = open(m_lockPath.c_str(), O_CREAT | O_RDWR, 0666);
@@ -351,7 +359,7 @@ class TSemRwLock : public ISemRwLock {
     bool init(const char *name)
     {
         assert(m_fd == -1);
-        m_lockPath = std::string("/tmp/") + "soui_flock_" + sanitizeName(name) + ".lock";
+        m_lockPath = std::string("/tmp/") + SWINX_IPC_NAMESPACE + "-flock-" + sanitizeName(name) + ".lock";
         m_fd = open(m_lockPath.c_str(), O_CREAT | O_RDWR, 0666);
         if (m_fd == -1)
         {
@@ -405,34 +413,36 @@ class TSemRwLock : public ISemRwLock {
 // ---------------------------------------------------------------------------
 // SWINX_LOCAL_HANDLE_TABLE：全局句柄表是否退化为"进程内表"
 //
-// 桌面（Linux/macOS）把全局句柄表放在一块命名共享内存里，让多个进程共享同一批
-// 命名对象（CreateEvent/CreateMutex/CreateFileMapping 的跨进程语义）。wasm 与
-// FreeRTOS 都是单进程平台，句柄只可能被本进程看到，共享内存语义没有任何用处：
-//
-//   - wasm：槽数 65535 × sizeof(HandleData)（wasm 的 wchar/MAX_PATH 布局下
-//     HandleData = 1152B）= 72MB。Emscripten 的 shm_open/mmap 落在 MEMFS，
-//     这块内存是从 wasm 线性内存里 memalign 出来的，创建即计入堆；桌面 mmap
-//     则是惰性分页、不计 RSS。于是同一个 demo 在浏览器里凭空多出 72MB，
-//     还额外触发两次线性内存扩容。
-//   - FreeRTOS：裸机没有共享内存/文件锁，句柄本来就只能进程内共享。
+// 由构建系统按平台给出（见 swinx/CMakeLists.txt 的 SWINX_LOCAL_HANDLE_TABLE
+// 选项，以 -DSWINX_LOCAL_HANDLE_TABLE=0/1 传入），也可在配置期显式覆盖：
+//   -DSWINX_LOCAL_HANDLE_TABLE=ON|OFF
 //
 // 置 1 后 GLobalHandleTable 不再构造 SharedMemory，改用进程内堆表
 // （槽位数见 sysobjs.cpp 的 kGlobal_Handle_Size），锁也从 fcntl 记录锁换成
-// 进程内互斥量，同时不再产生任何残留共享段或锁文件。
+// 进程内互斥量，同时不再产生任何残留共享段或锁文件，也不会与同机其它程序的
+// 命名对象相互干扰。
+//
+// 适用平台：wasm、FreeRTOS（单进程）、iOS（Apple 沙箱不提供可用的跨进程共享
+// 内存/文件锁语义）、Android/OHOS（App 按单进程使用，沙箱内共享内存/文件锁路径
+// 不可靠）。macOS 与桌面 Linux 默认仍用共享内存表：macOS 虽然不支持通过 HWND
+// 跨进程 SendMessage/PostMessage，但命名事件/互斥量/信号量可以借助共享内存表
+// 跨进程同步。
 // ---------------------------------------------------------------------------
-#if defined(__EMSCRIPTEN__) || SFR_PLATFORM
+#ifndef SWINX_LOCAL_HANDLE_TABLE
+#if defined(__EMSCRIPTEN__) || SFR_PLATFORM || defined(__IOS__) || defined(__ANDROID__) || defined(__OHOS__)
 #define SWINX_LOCAL_HANDLE_TABLE 1
 #else
 #define SWINX_LOCAL_HANDLE_TABLE 0
 #endif
+#endif
 
 // 句柄表槽位数。两个平台档位的差别就是这一块的体积差：wasm 下每槽
-// sizeof(HandleData) = 1152B，4096 槽约 4.7MB，而 65535 槽是 72MB。
+// sizeof(HandleData) = 1152B，64 槽约 72KB，而 65535 槽是 72MB。
 // 需要更多命名对象（或更大/更小内存预算）时用 CMake 变量覆盖，不要改这里：
 //   -DSWINX_HANDLE_TABLE_SIZE=2048
 // 未定义（默认）时回落到上面的平台内置值。
 #if SWINX_LOCAL_HANDLE_TABLE
-#define SWINX_HANDLE_TABLE_SIZE_DEFAULT 4096
+#define SWINX_HANDLE_TABLE_SIZE_DEFAULT 64
 #else
 #define SWINX_HANDLE_TABLE_SIZE_DEFAULT 65535
 #endif
