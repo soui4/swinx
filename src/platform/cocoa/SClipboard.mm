@@ -115,22 +115,34 @@ HRESULT SMimeData::GetData(FORMATETC *pformatetcIn, STGMEDIUM *pmedium) {
   std::unique_lock<std::recursive_mutex> lock(m_mutex);
 
   if (pformatetcIn->cfFormat == CF_UNICODETEXT) {
-    pformatetcIn->cfFormat = CF_TEXT;
-    HRESULT hr = GetData(pformatetcIn, pmedium);
+    // 用局部副本递归取 CF_TEXT，避免改写调用方传入的 FORMATETC。
+    FORMATETC fmtText = *pformatetcIn;
+    fmtText.cfFormat = CF_TEXT;
+    HRESULT hr = GetData(&fmtText, pmedium);
     if (hr != S_OK)
       return hr;
 
+    // CF_TEXT 分支负责补 NUL 终止；这里按缓冲区实际大小转换，
+    // 不能用 strlen：NSPasteboard 返回的 UTF-8 字节原本没有终止符，
+    // 历史实现对恰好 [data length] 的分配做 strlen 会越界读。
     const char *pData = (const char *)GlobalLock(pmedium->hGlobal);
-    size_t len = strlen(pData);
-    GlobalUnlock(pmedium->hGlobal);
+    size_t len = GlobalSize(pmedium->hGlobal);
+    if (len > 0 && pData[len - 1] == '\0')
+      len--;
     std::wstring wstr;
-    towstring(pData, len, wstr);
-    pmedium->hGlobal = GlobalReAlloc(pmedium->hGlobal,
-                                     (wstr.length() + 1) * sizeof(wchar_t),
-                                     GMEM_MOVEABLE);
-    void *dst = GlobalLock(pmedium->hGlobal);
-    memcpy(dst, wstr.c_str(), (wstr.length() + 1) * sizeof(wchar_t));
+    towstring(pData, (int)len, wstr);
     GlobalUnlock(pmedium->hGlobal);
+
+    HGLOBAL hWide = GlobalReAlloc(pmedium->hGlobal,
+                                  (wstr.length() + 1) * sizeof(wchar_t),
+                                  GMEM_MOVEABLE);
+    if (!hWide)
+      return E_OUTOFMEMORY;
+    pmedium->hGlobal = hWide;
+    wchar_t *dst = (wchar_t *)GlobalLock(hWide);
+    memcpy(dst, wstr.c_str(), (wstr.length() + 1) * sizeof(wchar_t));
+    GlobalUnlock(hWide);
+    pmedium->tymed = TYMED_HGLOBAL;
     return hr;
   } else {
     if (pformatetcIn->tymed != TYMED_HGLOBAL)
@@ -145,9 +157,17 @@ HRESULT SMimeData::GetData(FORMATETC *pformatetcIn, STGMEDIUM *pmedium) {
       if ([[pasteboard types] containsObject:type]) {
         NSData *data = [pasteboard dataForType:type];
         if (data) {
-          pmedium->hGlobal = GlobalAlloc(GMEM_MOVEABLE, [data length]);
+          // NSPasteboard 的文本字节不保证以 NUL 结尾，而调用方（richedit 的
+          // TextHGlobalAtoW 等）按 C 字符串处理；文本格式补终止符，
+          // 二进制格式保持原始长度。
+          size_t extra = (pformatetcIn->cfFormat == CF_TEXT) ? 1 : 0;
+          pmedium->hGlobal = GlobalAlloc(GMEM_MOVEABLE, [data length] + extra);
+          if (!pmedium->hGlobal)
+            return E_OUTOFMEMORY;
           void *buf = GlobalLock(pmedium->hGlobal);
           memcpy(buf, [data bytes], [data length]);
+          if (extra)
+            ((char *)buf)[[data length]] = '\0';
           GlobalUnlock(pmedium->hGlobal);
           pmedium->tymed = TYMED_HGLOBAL;
           return S_OK;
@@ -185,8 +205,13 @@ void SMimeData::flush() {
       if (!type || !it->data) {
         continue;
       }
-      NSData *data = [NSData dataWithBytes:GlobalLock(it->data)
-                                    length:GlobalSize(it->data)];
+      // HGLOBAL 中的文本按 C 字符串约定可能带尾部 NUL，发布到 NSPasteboard
+      // 前去掉，避免其它程序读到多余字节。
+      size_t size = GlobalSize(it->data);
+      const char *bytes = (const char *)GlobalLock(it->data);
+      if (it->fmt == CF_TEXT && size > 0 && bytes[size - 1] == '\0')
+        size--;
+      NSData *data = [NSData dataWithBytes:bytes length:size];
       GlobalUnlock(it->data);
       [pasteboard setData:data forType:type];
     }
@@ -218,9 +243,14 @@ HRESULT SMimeData::SetData(FORMATETC *pformatetc, STGMEDIUM *pmedium,
       //convert to utf8
       pdata->fmt = CF_TEXT;
       const wchar_t *src = (const wchar_t*)GlobalLock(pmedium->hGlobal);
-      int len = GlobalSize(pmedium->hGlobal)/sizeof(wchar_t);
+      // GlobalSize 含尾部 NUL 与堆对齐余量，先按 NUL 截断再转换，
+      // 避免把余量写进系统剪贴板文本。
+      size_t cap = GlobalSize(pmedium->hGlobal)/sizeof(wchar_t);
+      size_t len = 0;
+      while (len < cap && src[len] != 0)
+        len++;
       std::string strU8;
-      tostring(src,len,strU8);
+      tostring(src,(int)len,strU8);
       pdata->data = GlobalAlloc(0, strU8.size());
       void *dst = GlobalLock(pdata->data);
       memcpy(dst, strU8.c_str(), strU8.size());
@@ -381,13 +411,22 @@ HANDLE SClipboard::setClipboardData(UINT uFormat, HANDLE hMem) {
   if (uFormat == CF_UNICODETEXT) {
     // convert to utf8
     const wchar_t *src = (const wchar_t *)GlobalLock(hMem);
-    size_t len = GlobalSize(hMem) / sizeof(wchar_t);
+    // GlobalSize 可能包含尾部 NUL 甚至堆对齐余量，先按 NUL 截断，
+    // 否则会把余量当成正文写进系统剪贴板。
+    size_t cap = GlobalSize(hMem) / sizeof(wchar_t);
+    size_t len = 0;
+    while (len < cap && src[len] != 0)
+      len++;
     std::string str;
-    tostring(src, len, str);
+    tostring(src, (int)len, str);
     GlobalUnlock(hMem);
-    hMem = GlobalReAlloc(hMem, str.length(), 0);
-    void *buf = GlobalLock(hMem);
+    HGLOBAL hNew = GlobalReAlloc(hMem, str.length() + 1, GMEM_MOVEABLE);
+    if (!hNew)
+      return 0;
+    hMem = hNew;
+    char *buf = (char *)GlobalLock(hMem);
     memcpy(buf, str.c_str(), str.length());
+    buf[str.length()] = '\0';
     GlobalUnlock(hMem);
     uFormat = CF_TEXT;
   }

@@ -94,91 +94,98 @@ bool SMimeData::isEmpty() const{
 }
 
 HRESULT SMimeData::QueryGetData(FORMATETC *pformatetc) {
-    return E_NOTIMPL;
-    /*
   std::unique_lock<std::recursive_mutex> lock(m_mutex);
+  if (!(pformatetc->tymed & TYMED_HGLOBAL))
+    return DV_E_FORMATETC;
   @autoreleasepool {
+    UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
     CLIPFORMAT cf = pformatetc->cfFormat;
-    if(cf == CF_UNICODETEXT){
+    if (cf == CF_UNICODETEXT)
       cf = CF_TEXT;
+    if (cf == CF_TEXT) {
+      // UIPasteboard 不区分文本格式，统一通过 string 属性读取。
+      return pasteboard.string != nil ? S_OK : DV_E_FORMATETC;
     }
     NSString *type = SUIDataObjectProxy::getPasteboardType(cf);
-    if (!type) {
+    if (!type)
       return DV_E_FORMATETC;
-    }
-    UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
-    if ([[pasteboard pasteboardTypes] containsObject:type]) {
-      return S_OK;
-    }
-    // CF_TEXT 也通过 string 属性检查
-    if (cf == CF_TEXT && [pasteboard stringForType:UIPasteboardTypeAutomatic] != nil) {
-      return S_OK;
-    }
-    return DV_E_FORMATETC;
-  }*/
+    return [[pasteboard pasteboardTypes] containsObject:type] ? S_OK
+                                                              : DV_E_FORMATETC;
+  }
 }
 
 HRESULT SMimeData::GetData(FORMATETC *pformatetcIn, STGMEDIUM *pmedium) {
-    return E_NOTIMPL;
-    /*
   std::unique_lock<std::recursive_mutex> lock(m_mutex);
 
   if (pformatetcIn->cfFormat == CF_UNICODETEXT) {
-    pformatetcIn->cfFormat = CF_TEXT;
-    HRESULT hr = GetData(pformatetcIn, pmedium);
+    // 用局部副本递归取 CF_TEXT，避免改写调用方传入的 FORMATETC。
+    FORMATETC fmtText = *pformatetcIn;
+    fmtText.cfFormat = CF_TEXT;
+    HRESULT hr = GetData(&fmtText, pmedium);
     if (hr != S_OK)
       return hr;
 
+    // CF_TEXT 分支保证 UTF-8 缓冲带 NUL 终止；按实际大小转换，不能用 strlen。
     const char *pData = (const char *)GlobalLock(pmedium->hGlobal);
-    size_t len = strlen(pData);
-    GlobalUnlock(pmedium->hGlobal);
+    size_t len = GlobalSize(pmedium->hGlobal);
+    if (len > 0 && pData[len - 1] == '\0')
+      len--;
     std::wstring wstr;
-    towstring(pData, len, wstr);
-    pmedium->hGlobal = GlobalReAlloc(pmedium->hGlobal, GMEM_MOVEABLE,
-                                     (wstr.length() + 1) * sizeof(wchar_t));
-    void *dst = GlobalLock(pmedium->hGlobal);
-    memcpy(dst, wstr.c_str(), (wstr.length() + 1) * sizeof(wchar_t));
+    towstring(pData, (int)len, wstr);
     GlobalUnlock(pmedium->hGlobal);
-    return hr;
-  } else {
-    if (pformatetcIn->tymed != TYMED_HGLOBAL)
-      return DV_E_TYMED;
-    @autoreleasepool {
-      UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
-      // CF_TEXT 通过 string 读取
-      if (pformatetcIn->cfFormat == CF_TEXT) {
-        NSString *str = [pasteboard stringForType:UIPasteboardTypeAutomatic];
-        if (str) {
-          size_t len = [str lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-          pmedium->hGlobal = GlobalAlloc(0, len + 1);
-          char *dst = (char *)GlobalLock(pmedium->hGlobal);
-          memcpy(dst, [str UTF8String], len);
-          dst[len] = 0;
-          GlobalUnlock(pmedium->hGlobal);
-          pmedium->tymed = TYMED_HGLOBAL;
-          return S_OK;
-        }
-        return DV_E_FORMATETC;
-      }
-      NSString *type = SUIDataObjectProxy::getPasteboardType(pformatetcIn->cfFormat);
-      if (!type) {
-        return DV_E_FORMATETC;
-      }
-      if ([[pasteboard pasteboardTypes] containsObject:type]) {
-        NSData *data = [pasteboard dataForType:type];
-        if (data) {
-          pmedium->hGlobal = GlobalAlloc(GMEM_MOVEABLE, [data length]);
-          void *buf = GlobalLock(pmedium->hGlobal);
-          memcpy(buf, [data bytes], [data length]);
-          GlobalUnlock(pmedium->hGlobal);
-          pmedium->tymed = TYMED_HGLOBAL;
-          return S_OK;
-        }
-      }
-      return DV_E_FORMATETC;
-    }
+
+    HGLOBAL hWide = GlobalReAlloc(pmedium->hGlobal,
+                                  (wstr.length() + 1) * sizeof(wchar_t),
+                                  GMEM_MOVEABLE);
+    if (!hWide)
+      return E_OUTOFMEMORY;
+    pmedium->hGlobal = hWide;
+    wchar_t *dst = (wchar_t *)GlobalLock(hWide);
+    memcpy(dst, wstr.c_str(), (wstr.length() + 1) * sizeof(wchar_t));
+    GlobalUnlock(hWide);
+    pmedium->tymed = TYMED_HGLOBAL;
+    return S_OK;
   }
-     */
+
+  if (pformatetcIn->tymed != TYMED_HGLOBAL)
+    return DV_E_TYMED;
+  @autoreleasepool {
+    UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
+    if (pformatetcIn->cfFormat == CF_TEXT) {
+      NSString *str = pasteboard.string;
+      if (!str)
+        return DV_E_FORMATETC;
+      NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
+      // 文本缓冲必须带 NUL 终止：调用方（richedit 的 TextHGlobalAtoW 等）
+      // 按 C 字符串处理，且 CF_UNICODETEXT 分支会按 GlobalSize 读取。
+      pmedium->hGlobal = GlobalAlloc(GMEM_MOVEABLE, [data length] + 1);
+      if (!pmedium->hGlobal)
+        return E_OUTOFMEMORY;
+      char *dst = (char *)GlobalLock(pmedium->hGlobal);
+      memcpy(dst, [data bytes], [data length]);
+      dst[[data length]] = '\0';
+      GlobalUnlock(pmedium->hGlobal);
+      pmedium->tymed = TYMED_HGLOBAL;
+      return S_OK;
+    }
+    NSString *type = SUIDataObjectProxy::getPasteboardType(pformatetcIn->cfFormat);
+    if (!type)
+      return DV_E_FORMATETC;
+    if ([[pasteboard pasteboardTypes] containsObject:type]) {
+      NSData *data = [pasteboard dataForPasteboardType:type];
+      if (data) {
+        pmedium->hGlobal = GlobalAlloc(GMEM_MOVEABLE, [data length]);
+        if (!pmedium->hGlobal)
+          return E_OUTOFMEMORY;
+        void *buf = GlobalLock(pmedium->hGlobal);
+        memcpy(buf, [data bytes], [data length]);
+        GlobalUnlock(pmedium->hGlobal);
+        pmedium->tymed = TYMED_HGLOBAL;
+        return S_OK;
+      }
+    }
+    return DV_E_FORMATETC;
+  }
 }
 
 HRESULT SMimeData::GetDataHere(FORMATETC *pformatetc, STGMEDIUM *pmedium) {
@@ -209,8 +216,13 @@ void SMimeData::flush() {
         continue;
       }
       if (it->fmt == CF_TEXT) {
-        NSData *data = [NSData dataWithBytes:GlobalLock(it->data)
-                                      length:GlobalSize(it->data)];
+        // HGLOBAL 中的文本按 C 字符串约定带尾部 NUL，写入 UIPasteboard 前去掉，
+        // 否则复制出去的字符串末尾会多一个不可见的 U+0000。
+        size_t size = GlobalSize(it->data);
+        const char *bytes = (const char *)GlobalLock(it->data);
+        if (size > 0 && bytes[size - 1] == '\0')
+          size--;
+        NSData *data = [NSData dataWithBytes:bytes length:size];
         GlobalUnlock(it->data);
         NSString *str = [[NSString alloc] initWithData:data
                                             encoding:NSUTF8StringEncoding];
@@ -252,9 +264,14 @@ HRESULT SMimeData::SetData(FORMATETC *pformatetc, STGMEDIUM *pmedium,
   if(pdata->fmt == CF_UNICODETEXT){
       pdata->fmt = CF_TEXT;
       const wchar_t *src = (const wchar_t*)GlobalLock(pmedium->hGlobal);
-      int len = GlobalSize(pmedium->hGlobal)/sizeof(wchar_t);
+      // GlobalSize 含尾部 NUL 与堆对齐余量，先按 NUL 截断再转换，
+      // 避免把余量写进系统剪贴板文本。
+      size_t cap = GlobalSize(pmedium->hGlobal)/sizeof(wchar_t);
+      size_t len = 0;
+      while (len < cap && src[len] != 0)
+        len++;
       std::string strU8;
-      tostring(src,len,strU8);
+      tostring(src,(int)len,strU8);
       pdata->data = GlobalAlloc(0, strU8.size());
       void *dst = GlobalLock(pdata->data);
       memcpy(dst, strU8.c_str(), strU8.size());
@@ -380,20 +397,18 @@ void SClipboard::flushClipboard() {
 }
 
 bool SClipboard::hasFormat(UINT format) {
-    return FALSE;
-    /*
   @autoreleasepool {
     UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
-    if(format == CF_UNICODETEXT)
+    if (format == CF_UNICODETEXT)
       format = CF_TEXT;
     if (format == CF_TEXT) {
-      return [pasteboard stringForType:UIPasteboardTypeAutomatic] != nil;
+      return pasteboard.string != nil;
     }
     NSString *type = SUIDataObjectProxy::getPasteboardType(format);
     if (!type)
       return FALSE;
     return [[pasteboard pasteboardTypes] containsObject:type];
-  }*/
+  }
 }
 
 HANDLE SClipboard::getClipboardData(UINT uFormat) {
@@ -414,13 +429,22 @@ HANDLE SClipboard::setClipboardData(UINT uFormat, HANDLE hMem) {
   }
   if (uFormat == CF_UNICODETEXT) {
     const wchar_t *src = (const wchar_t *)GlobalLock(hMem);
-    size_t len = GlobalSize(hMem) / sizeof(wchar_t);
+    // GlobalSize 可能包含尾部 NUL 甚至堆对齐余量，先按 NUL 截断，
+    // 否则会把余量当成正文写进系统剪贴板。
+    size_t cap = GlobalSize(hMem) / sizeof(wchar_t);
+    size_t len = 0;
+    while (len < cap && src[len] != 0)
+      len++;
     std::string str;
-    tostring(src, len, str);
+    tostring(src, (int)len, str);
     GlobalUnlock(hMem);
-    hMem = GlobalReAlloc(hMem, str.length(), 0);
-    void *buf = GlobalLock(hMem);
+    HGLOBAL hNew = GlobalReAlloc(hMem, str.length() + 1, GMEM_MOVEABLE);
+    if (!hNew)
+      return 0;
+    hMem = hNew;
+    char *buf = (char *)GlobalLock(hMem);
     memcpy(buf, str.c_str(), str.length());
+    buf[str.length()] = '\0';
     GlobalUnlock(hMem);
     uFormat = CF_TEXT;
   }

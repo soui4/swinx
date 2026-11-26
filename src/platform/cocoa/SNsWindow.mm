@@ -546,6 +546,34 @@ defer:(BOOL)flag;
     }
 }
 
+// 组字串（preedit）叠加绘制：SOUI 的 SEdit 不绘制 composition，macOS 系统也不会
+// 代绘 NSTextInputClient 的 marked text，不在这里画出来用户就看不到拼音/候选过程。
+// 调用时上下文已按 1/scale 缩放到物理像素，因此直接使用 GetCaretPos 的像素坐标
+// （相对宿主窗口客户区，y 向下）；视图 isFlipped=YES，绘制原点即左上角。
+- (void)drawMarkedTextInContext:(CGContextRef)cgContext {
+    if (!cgContext || _markedText.length == 0 || !m_pListener)
+        return;
+
+    POINT pt = {0, 0};
+    if (!GetCaretPos(&pt))
+        return;
+
+    int caretH = 0;
+    SConnection *conn = dynamic_cast<SConnection *>(m_pListener);
+    if (conn && conn->GetCaretInfo())
+        caretH = conn->GetCaretInfo()->nHeight;
+    if (caretH <= 0)
+        caretH = 16;
+
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:caretH * 0.8],
+        NSForegroundColorAttributeName: [NSColor blackColor],
+        NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+        NSUnderlineColorAttributeName: [NSColor blackColor],
+    };
+    [_markedText drawAtPoint:NSMakePoint(pt.x, pt.y) withAttributes:attrs];
+}
+
 - (void)drawRect:(NSRect)dirtyRect {
     CGContextRef cgContext = [[NSGraphicsContext currentContext] CGContext];
     if (!m_pListener)
@@ -606,6 +634,7 @@ defer:(BOOL)flag;
                (LONG)(physRect.origin.x + physRect.size.width),
                (LONG)(physRect.origin.y + physRect.size.height)};
     m_pListener->OnDrawRect(m_hWnd, rc, cgContext);
+    [self drawMarkedTextInContext:cgContext];
     if (cgContext)
         CGContextRestoreGState(cgContext);
     if (bClipChildren)
@@ -870,6 +899,18 @@ defer:(BOOL)flag;
 - (void)keyDown:(NSEvent *)event {
     if(!_bEnabled)
         return;
+    // 组字期间（拼音未上屏）Backspace/方向键/Enter 由输入法用于改拼音、选词和确认，
+    // 必须在 isNavigationKey 之前交给 NSTextInputContext；否则这些键被截走，
+    // 候选框与组字状态错乱。Command 组合（Cmd+A/C/V 等）仍按应用快捷键处理。
+    if(m_bIsImeEnabled && [self hasMarkedText] &&
+       !([event modifierFlags] & NSEventModifierFlagCommand)){
+        if (self.inputContext && [self.inputContext handleEvent:event]) {
+            return;
+        }
+        // 输入法未消费（无候选的普通键），按普通按键下发，避免二次 handleEvent。
+        [self onKeyDown:event];
+        return;
+    }
     if([self isFunKey: [event keyCode]]){
         [self onKeyDown:event];
         return;
@@ -909,6 +950,16 @@ defer:(BOOL)flag;
 - (void)keyUp:(NSEvent *)event{
     if(!_bEnabled)
         return;
+    // 与 keyDown: 对称：组字期间的按键归输入法，keyUp 不能被 isNavigationKey
+    // 提前截走，否则 inputContext 收到不成对的 down/up。
+    if(m_bIsImeEnabled && [self hasMarkedText] &&
+       !([event modifierFlags] & NSEventModifierFlagCommand)){
+        if (self.inputContext && [self.inputContext handleEvent:event]) {
+            return;
+        }
+        [self onKeyUp:event];
+        return;
+    }
     if([self isFunKey: [event keyCode]]){
         [self onKeyUp:event];
         return;
@@ -1151,42 +1202,56 @@ defer:(BOOL)flag;
     [self onFunctionKey];
 }
 
+// 把输入法提交的文本按 Unicode 码点逐个派发 WM_IME_CHAR。
+// 提交事件没有对应的 WM_KEYDOWN，不能退回 onKeyDown/onKeyUp，否则文本被丢弃。
+- (void)dispatchImeText:(NSString *)text {
+    const char *str = [text UTF8String];
+    if (!str)
+        return;
+    std::wstring wstr;
+    towstring(str, -1, wstr);
+    for (size_t i = 0; i < wstr.length(); i++) {
+        m_pListener->OnNsEvent(m_hWnd, WM_IME_CHAR, wstr[i], 0);
+    }
+}
+
 - (void)insertText:(id)aString replacementRange:(NSRange)replacementRange {
     @try {
         if (!aString) {
             return;
         }
-        
-        NSEvent *currentEvent = [NSApp currentEvent];
-        if([self hasMarkedText]){
+
+        /* Could be NSString or NSAttributedString, so we have
+        * to test and convert it before dispatch as IME text */
+        NSString *text = nil;
+        if ([aString isKindOfClass: [NSAttributedString class]]) {
+            text = [aString string];
+        } else if ([aString isKindOfClass: [NSString class]]) {
+            text = (NSString *)aString;
+        }
+        if (!text || [text length] == 0)
+            return;
+
+        if ([self hasMarkedText]) {
             [self unmarkText];
-            //send WM_IME_CHAR  message
-            const char *str = NULL;
-            /* Could be NSString or NSAttributedString, so we have
-            * to test and convert it before return as SDL event */
-            if ([aString isKindOfClass: [NSAttributedString class]]) {
-                NSString *stringValue = [aString string];
-                if (stringValue) {
-                    str = [stringValue UTF8String];
-                }
-            } else if ([aString isKindOfClass: [NSString class]]) {
-                str = [aString UTF8String];
-            }
-            
-            if (str) {
-                //SLOG_STMI()<<"hjx insertText:"<<str<<" hWnd="<<m_hWnd;
-                std::wstring wstr;
-                towstring(str, -1, wstr);
-                for(int i=0;i<wstr.length();i++){
-                    m_pListener->OnNsEvent(m_hWnd, WM_IME_CHAR, wstr[i], 0);
-                }
-            }
-        }else{
-            if(currentEvent && currentEvent.type==NSEventTypeKeyDown){
-                [self onKeyDown:currentEvent];
-            }else if(currentEvent && currentEvent.type==NSEventTypeKeyUp){
-                [self onKeyUp:currentEvent];
-            }
+            [self dispatchImeText:text];
+            return;
+        }
+
+        // hasMarkedText == NO 时也可能是输入法直接提交：中文标点、鼠标点选候选词、
+        // 或先 unmarkText 再 insertText 的输入法。历史实现只把该路径当成按键
+        // （甚至直接丢弃），文本被静默吞掉。单字符 ASCII 仍走按键路径，
+        // 保证普通英文输入不会被重复派发。
+        if ([text length] > 1 || [text characterAtIndex:0] >= 0x80) {
+            [self dispatchImeText:text];
+            return;
+        }
+
+        NSEvent *currentEvent = [NSApp currentEvent];
+        if(currentEvent && currentEvent.type==NSEventTypeKeyDown){
+            [self onKeyDown:currentEvent];
+        }else if(currentEvent && currentEvent.type==NSEventTypeKeyUp){
+            [self onKeyUp:currentEvent];
         }
     } @catch (NSException *exception) {
         SLOG_STMI()<<"hjx insertText exception:"<<[exception description];
@@ -1217,6 +1282,8 @@ defer:(BOOL)flag;
 
         _selectedRange = selectedRange;
         _markedRange = NSMakeRange(0, [aString length]);
+        // 组字串由 drawRect 叠加绘制，状态变化后需要重绘
+        [self setNeedsDisplay:YES];
     } @catch (NSException *exception) {
         SLOG_STMI()<<"hjx setMarkedText exception:"<<[exception description];
         [self unmarkText];
@@ -1226,6 +1293,7 @@ defer:(BOOL)flag;
 - (void)unmarkText
 {
     _markedText = nil;
+    [self setNeedsDisplay:YES];
 }
 
 - (NSRange)selectedRange {

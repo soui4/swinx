@@ -125,6 +125,9 @@ BOOL IsUiWindow(HWND hWnd){
 /** 文本位置 token 映射：简单用整数索引 → UITextPosition。 */
 @property (nonatomic, strong) NSMutableDictionary<NSNumber*, UITextPosition*> *textPositions;
 
+/** 组字期间被输入法消费的硬件按键 keyCode，按下结束时不再补发 WM_KEYUP。 */
+@property (nonatomic, strong) NSMutableSet<NSNumber*> *imeConsumedKeys;
+
 - (instancetype)initWithFrame:(CGRect)frameRect withListener:(SConnBase*)listener withParent:(HWND)hParent withDblClick:(BOOL)bAutoDblClick;
 - (void)destroy;
 - (void)onActive:(BOOL)isActive;
@@ -308,6 +311,34 @@ static void swinx_cgDataProviderRelease(void *info, const void *data, size_t siz
     free(info);
 }
 
+// 组字串（preedit）叠加绘制：SOUI 的 SEdit 不绘制 composition，iOS 系统也不会
+// 代绘，不在这里画出来用户就看不到拼音/候选输入过程。
+// 调用时上下文已按 1/scale 缩放到物理像素，因此直接使用 GetCaretPos 的像素坐标。
+- (void)drawMarkedTextInContext:(CGContextRef)ctx{
+    NSString *marked = self.markedText;
+    if (marked.length == 0 || !self.listener)
+        return;
+
+    POINT pt = {0, 0};
+    if (!GetCaretPos(&pt))
+        return;
+
+    int caretH = 0;
+    SConnection *conn = dynamic_cast<SConnection *>(self.listener);
+    if (conn && conn->GetCaretInfo())
+        caretH = conn->GetCaretInfo()->nHeight;
+    if (caretH <= 0)
+        caretH = 20;
+
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [UIFont systemFontOfSize:caretH * 0.8],
+        NSForegroundColorAttributeName: [UIColor blackColor],
+        NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle),
+        NSUnderlineColorAttributeName: [UIColor blackColor],
+    };
+    [marked drawAtPoint:CGPointMake(pt.x, pt.y) withAttributes:attrs];
+}
+
 - (void)drawRect:(CGRect)dirtyRect{
     CGContextRef cgContext = UIGraphicsGetCurrentContext();
     if(!cgContext || !self.listener)
@@ -333,6 +364,7 @@ static void swinx_cgDataProviderRelease(void *info, const void *data, size_t siz
                (LONG)((dirtyRect.origin.x + dirtyRect.size.width) * scale),
                (LONG)((dirtyRect.origin.y + dirtyRect.size.height) * scale)};
     self.listener->OnDrawRect(m_hWnd, rc, cgContext);
+    [self drawMarkedTextInContext:cgContext];
 
     CGContextRestoreGState(cgContext);
 }
@@ -473,6 +505,15 @@ static void postChar(SConnBase *listener, HWND hWnd, wchar_t c, LPARAM lParam){
         if(vkCode == 0)
             continue;
         Keyboard::instance().setKeyState(vkCode, 1);
+        // 组字期间（markedText 非空）的硬件退格属于输入法：收缩 markedText，
+        // 不再下发 WM_KEYDOWN/WM_CHAR，并记录 keyCode 以抑制配对发出的 WM_KEYUP。
+        if (vkCode == VK_BACK && [self hasMarkedText] && !ctrlDown && !altDown && !winDown) {
+            if (!self.imeConsumedKeys)
+                self.imeConsumedKeys = [NSMutableSet set];
+            [self.imeConsumedKeys addObject:@(key.keyCode)];
+            [self deleteBackward];
+            continue;
+        }
         LPARAM lParam = ((LPARAM)key.keyCode << 16);
         self.listener->OnNsEvent(m_hWnd, WM_KEYDOWN, vkCode, lParam);
         // 硬件键盘：iOS 上 scanCodeToChar 始终返回 0，TranslateMessage 无法产生 WM_CHAR。
@@ -500,6 +541,11 @@ static void postChar(SConnBase *listener, HWND hWnd, wchar_t c, LPARAM lParam){
         if(vkCode == 0)
             continue;
         Keyboard::instance().setKeyState(vkCode, 0);
+        if (self.imeConsumedKeys &&
+            [self.imeConsumedKeys containsObject:@(key.keyCode)]) {
+            [self.imeConsumedKeys removeObject:@(key.keyCode)];
+            continue;
+        }
         LPARAM lParam = ((LPARAM)key.keyCode << 16);
         self.listener->OnNsEvent(m_hWnd, WM_KEYUP, vkCode, lParam);
     }
@@ -537,6 +583,19 @@ static void postChar(SConnBase *listener, HWND hWnd, wchar_t c, LPARAM lParam){
 }
 
 - (void)deleteBackward{
+    // 组字期间（hasMarkedText）Backspace 属于输入法，用于删拼音/候选。
+    // UITextInput 客户端需要自己收缩 markedText，系统不会代为修改文本；
+    // 若直接下发 WM_CHAR(VK_BACK) 会删掉文档正文而不是组字内容。
+    if([self hasMarkedText]){
+        NSString *marked = self.markedText ?: @"";
+        if(marked.length > 1){
+            [self setMarkedText:[marked substringToIndex:marked.length - 1]
+                  selectedRange:NSMakeRange(marked.length - 1, 0)];
+        }else{
+            [self unmarkText];
+        }
+        return;
+    }
     // Backspace：发送 WM_KEYDOWN + WM_CHAR(VK_BACK)。
     // SOUI 的 SEdit/SRichEdit 依赖 WM_CHAR(VK_BACK) 来执行删除，
     // 仅发 WM_KEYDOWN 不会触发 OnChar，控件收不到删除命令。
@@ -612,6 +671,8 @@ static void postChar(SConnBase *listener, HWND hWnd, wchar_t c, LPARAM lParam){
         [self.inputDelegate selectionWillChange:self];
         [self.inputDelegate selectionDidChange:self];
     }
+    // 组字串由 drawRect 叠加绘制，状态变化后需要重绘
+    [self setNeedsDisplay];
 }
 
 - (void)unmarkText{
@@ -621,6 +682,7 @@ static void postChar(SConnBase *listener, HWND hWnd, wchar_t c, LPARAM lParam){
         [self.inputDelegate textWillChange:self];
         [self.inputDelegate textDidChange:self];
     }
+    [self setNeedsDisplay];
 }
 
 // ---- text positions: 用整数索引包装成 UITextPosition ----
