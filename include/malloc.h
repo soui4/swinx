@@ -60,7 +60,7 @@ extern "C"
             return NULL;
         return ptr;
 #else
-        return memalign(alignment, size);
+    return memalign(alignment, size);
 #endif
     }
 

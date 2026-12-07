@@ -39,7 +39,7 @@ struct DCState
     CGAffineTransform worldMtx;
     FLOAT miterLimit;
     POINT curPos;
-    HRGN hClipRgn;   // SaveDC 时的精确 clip 快照(NULL=当时无裁剪)
+    HRGN hClipRgn; // SaveDC 时的精确 clip 快照(NULL=当时无裁剪)
 #else
     cairo_matrix_t mtx;
 #endif

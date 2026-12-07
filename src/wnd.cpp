@@ -1142,12 +1142,12 @@ static LRESULT CallWindowProcPriv(WNDPROC proc, HWND hWnd, UINT msg, WPARAM wp, 
         }
 #endif
 #if defined(__OHOS__) || defined(__ANDROID__) || defined(__IOS__)
-    { // for mobile os
-        POINT pt;
-        wndObj->mConnection->GetCursorPos(&pt);
-        wndObj->htCode = CallWindowObjProc(wndObj, proc, hWnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
-        CallWindowObjProc(wndObj, proc, hWnd, WM_MOUSEMOVE, 0, lp);
-    }
+        { // for mobile os
+            POINT pt;
+            wndObj->mConnection->GetCursorPos(&pt);
+            wndObj->htCode = CallWindowObjProc(wndObj, proc, hWnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+            CallWindowObjProc(wndObj, proc, hWnd, WM_MOUSEMOVE, 0, lp);
+        }
 #endif
         bSkipMsg = (0 == HandleNcTestCode(hWnd, wndObj->htCode));
         if (bSkipMsg)
@@ -2501,7 +2501,7 @@ HDC BeginPaint(HWND hWnd, PAINTSTRUCT *ps)
     if (!wndObj)
         return 0;
     wndObj->AddRef();
-    //SLOG_STMW()<<"tagpaint, beginPaint hwnd="<<hWnd;
+    // SLOG_STMW()<<"tagpaint, beginPaint hwnd="<<hWnd;
     // BeginPaint/EndPaint is itself a GetDC/ReleaseDC pair.  Tag *this* GetDC
     // as the one that defers commit; the matching ReleaseDC in EndPaint will
     // restore the count and present the finished frame.
@@ -2534,7 +2534,7 @@ BOOL EndPaint(HWND hWnd, const PAINTSTRUCT *ps)
     // nDeferCommit drops back to zero and this ReleaseDC performs the single
     // commit of the frame.  No flag is poked from here.
     BOOL ret = ReleaseDC(hWnd, ps->hdc);
-    //SLOG_STMW()<<"tagpaint, endPaint hwnd="<<hWnd;
+    // SLOG_STMW()<<"tagpaint, endPaint hwnd="<<hWnd;
     return ret;
 }
 
@@ -3675,7 +3675,6 @@ static int ReleaseDCInternal(HWND hWnd, HDC hdc, BOOL bCommit)
     wndObj->mConnection->commitCanvas(hWnd, rc);
     return 1;
 }
-
 
 int MapWindowPoints(HWND hWndFrom, HWND hWndTo, LPPOINT lpPoint, UINT nCount)
 {

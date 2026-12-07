@@ -129,12 +129,11 @@ extern "C"
     /* 询问某个菜单（uSubMenu == 0 为根菜单）有多少项 */
     typedef int(WINAPI *PFN_TRAYMENUCOUNT)(HWND hWnd, UINT uID, UINT uSubMenu, LPVOID pCtx);
     /* 取第 iIndex 项（0 基）的内容 */
-    typedef BOOL(WINAPI *PFN_TRAYMENUITEM)(HWND hWnd, UINT uID, UINT uSubMenu, int iIndex,
-                                           PTRAYMENUITEMW pItem, LPVOID pCtx);
+    typedef BOOL(WINAPI *PFN_TRAYMENUITEM)(HWND hWnd, UINT uID, UINT uSubMenu, int iIndex, PTRAYMENUITEMW pItem, LPVOID pCtx);
 
     typedef struct _TRAYMENUPROVIDER
     {
-        HWND hWndCmd;              /* WM_COMMAND 投递目标；NULL = 投给 hWnd（通知窗口） */
+        HWND hWndCmd;               /* WM_COMMAND 投递目标；NULL = 投给 hWnd（通知窗口） */
         PFN_TRAYMENUCOUNT pfnCount; /* 必填 */
         PFN_TRAYMENUITEM pfnItem;   /* 必填 */
         LPVOID pCtx;                /* 回调上下文（通常是应用对象指针） */
@@ -147,7 +146,7 @@ extern "C"
     /* 菜单内容变化（如勾选状态）后调用，通知宿主重新拉取布局。
      * 未注册 provider 或平台不支持时返回 FALSE。 */
     BOOL WINAPI UpdateTrayMenu(HWND hWnd, UINT uID);
-#endif// defined(__linux__) && defined(SWINX_USE_WAYLAND)
+#endif // defined(__linux__) && defined(SWINX_USE_WAYLAND)
 
 #ifdef UNICODE
 #define NOTIFYICONDATA   NOTIFYICONDATAW

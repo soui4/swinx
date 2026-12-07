@@ -834,7 +834,7 @@ extern "C"
 #define VK_ACCEPT     0x1E
 #define VK_MODECHANGE 0x1F
 
-#define VK_SPACE    0x20
+#define VK_SPACE 0x20
 
 /* 字母与数字键的虚拟键值与 ASCII 一致（Win32 语义）。 */
 #define VK_0 0x30

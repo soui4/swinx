@@ -18,8 +18,8 @@
 #define TIMERID_POPSUBMENU     100
 #define TIMESPAN_PUPUPSUBMENU  500
 /* 菜单循环会阻塞在 WaitMessage 上，用它定期唤醒并复查「菜单是否还持有焦点」。 */
-#define TIMERID_MENU_POLL      101
-#define TIMESPAN_MENU_POLL     15
+#define TIMERID_MENU_POLL  101
+#define TIMESPAN_MENU_POLL 15
 
 #if defined(__APPLE__)
 /* 由 cocoa 平台层（SNsWindow.mm）实现：菜单跟踪期间补发鼠标移动，并在
@@ -214,6 +214,7 @@ class CMenu : public CNativeWnd {
     BOOL SetMenuInfo(LPCMENUINFO lpMenuInfo);
 
     BOOL GetItemRect(int iItem, RECT *prc) const;
+
   public:
     static BOOL EndMenu(int nCmdId = 0);
 
@@ -657,10 +658,8 @@ void CMenu::DrawItemLoop(HDC memdc, RECT clentRc)
                 std::string strTitle(txt, (size_t)(pTab - txt));
                 RECT rcKey = rcText;
                 rcKey.right -= nRightPad;
-                DrawTextA(memdc, strTitle.c_str(), -1, &rcText,
-                          DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-                DrawTextA(memdc, pTab + 1, -1, &rcKey,
-                          DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
+                DrawTextA(memdc, strTitle.c_str(), -1, &rcText, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+                DrawTextA(memdc, pTab + 1, -1, &rcKey, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS);
             }
             else
             {
