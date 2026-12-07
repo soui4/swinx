@@ -171,7 +171,10 @@ BOOL WINAPI SetFileTime(HANDLE hFile, const LPFILETIME lpCreationTime __attribut
 {
     _FileData *fd = GetFD(hFile);
     if (!fd)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
+    }
     // Win32 semantics: a NULL time keeps the current value, which maps to
     // UTIME_OMIT. Uninitialized entries would feed garbage nanoseconds into
     // futimens and make the call fail with EINVAL.
@@ -185,7 +188,13 @@ BOOL WINAPI SetFileTime(HANDLE hFile, const LPFILETIME lpCreationTime __attribut
         FileTime2TimeSpec(lpLastWriteTime, ts[1]);
     }
 
-    return 0 == futimens(fd->fd, ts);
+    if (0 == futimens(fd->fd, ts))
+        return TRUE;
+
+    /* 与 Win32 一致：失败必须留下可查询的错误码。POSIX 侧 GetLastError()
+     * 返回 errno，futimens 失败时通常已填好；兜底一个 EINVAL 防止空码。 */
+    SetLastError(errno != 0 ? errno : EINVAL);
+    return FALSE;
 }
 
 BOOL WINAPI GetFileTime(HANDLE hFile, LPFILETIME lpCreationTime, LPFILETIME lpLastAccessTime, LPFILETIME lpLastWriteTime)
