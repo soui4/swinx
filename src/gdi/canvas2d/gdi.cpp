@@ -776,17 +776,11 @@ HDC__::HDC__(HWND _hwnd)
     pen = (HPEN)GetStockObject(BLACK_PEN);
     brush = (HBRUSH)GetStockObject(NULL_BRUSH);
     hfont = (HFONT)GetStockObject(SYSTEM_FONT);
-    /* 必须显式初始化：SelectObject(OBJ_BITMAP) 把 hdc->bmp 当作「上一张位图」返回给
-     * 调用方，调用方随后原样选回来（test_dc.cpp 的 compatible_bitmap_and_pixels、
-     * SOUI 的 SaveDC/RestoreDC 与 SRenderTarget_GDI 都是这个写法）。这里不写就是
-     * 未初始化的堆内存，返回的是野指针，下一次 GetObjectType() 解引用直接
-     * wasm trap（memory access out of bounds），整条测试/渲染链中断。
-     * 口径与真 GDI 一致：新建 DC 没有选中位图，所以是 NULL；SelectObject(hdc, NULL)
-     * 在入口就被挡掉，不会二次解引用。cairo/桌面后端在 sdc.cpp 的构造列表里选了
-     * NULL_BITMAP，是同一语义（那里的 stock 位图指向空表面）。 */
     bmp = NULL;
+    uGetFlags = 0;
     bkMode = OPAQUE;
     nSave = 0;
+    nDeferCommit = 0;
     textAlign = TA_LEFT | TA_TOP;
     rop2 = R2_COPYPEN;
     polyFillMode = ALTERNATE;

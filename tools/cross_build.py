@@ -69,6 +69,38 @@ DEFAULT_OHOS_SDK_URL = ("https://repo.huaweicloud.com/harmonyos/os/6.1-LTS/"
                         "ohos-sdk-windows_linux-public.tar.gz")
 OHOS_NATIVE_MEMBER = "*/linux/native-linux-*.zip"
 
+# 华为云 repo.huaweicloud.com 的 openresty 会把默认的 "Python-urllib/<ver>" UA
+# 一律判 403。实测同一台机器、同一个 URL：不带 UA 的请求 403，换成 curl /
+# wget / 浏览器的 UA 立刻 200（Content-Length 3236338192）。所以这既不是 URL
+# 失效也不是 IP 封禁，而是 WAF 的 UA 过滤 —— 下载必须显式带一个普通 UA，否则
+# 这条 CI 只在"WAF 恰好放行"时才绿。
+HTTP_USER_AGENT = ("Mozilla/5.0 (compatible; soui-cross-build/1.0; "
+                   "+https://github.com/soui4/soui)")
+
+
+def open_url(url, timeout=120, attempts=3):
+    """打开远程归档：显式 UA + 只对网络层失败重试。
+
+    HTTPError（4xx/5xx）不重试：同一个请求重发还是同样的结果，把状态码直接
+    报出来比刷三次日志有用。
+    """
+    import time
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": HTTP_USER_AGENT})
+    for i in range(attempts):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            fail("下载 %s 失败：HTTP %d %s（403 多是 UA/镜像策略，不是网络抖动）"
+                 % (url, e.code, e.reason))
+        except Exception as e:
+            if i + 1 == attempts:
+                fail("下载 %s 失败：%s" % (url, e))
+            log("下载中断（第 %d/%d 次）：%s；重试" % (i + 1, attempts, e))
+            time.sleep(3 * (i + 1))
+
 
 def log(msg):
     print("[cross_build] %s" % msg, flush=True)
@@ -338,9 +370,17 @@ def cmd_fetch_ohos(argv):
         return 0
 
     if a.url.startswith(("http://", "https://")):
-        import urllib.request
         log("下载 %s" % a.url)
-        stream = urllib.request.urlopen(a.url, timeout=120)
+        stream = open_url(a.url)
+        try:
+            total = int(stream.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        if total:
+            # 3.2GB 的归档只打印首尾两行，中间 10 多分钟没有输出，CI 日志里
+            # 看着像卡死；先把总量说出来，进度心里有数。
+            log("归档 %.1f GB，流式扫描到目标成员即停止"
+                % (total / 1073741824.0))
     else:
         log("读取本地归档 %s" % a.url)
         stream = open(a.url, "rb")
