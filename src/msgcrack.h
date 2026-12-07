@@ -812,7 +812,7 @@
     if (uMsg == WM_KEYDOWN)                                                              \
     {                                                                                    \
         SetMsgHandled(TRUE);                                                             \
-        func((TCHAR)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
+        func((UINT)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
         lResult = 0;                                                                     \
         if (IsMsgHandled())                                                              \
             return TRUE;                                                                 \
@@ -823,7 +823,7 @@
     if (uMsg == WM_KEYUP)                                                                \
     {                                                                                    \
         SetMsgHandled(TRUE);                                                             \
-        func((TCHAR)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
+        func((UINT)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
         lResult = 0;                                                                     \
         if (IsMsgHandled())                                                              \
             return TRUE;                                                                 \
@@ -834,7 +834,7 @@
     if (uMsg == WM_CHAR)                                                                 \
     {                                                                                    \
         SetMsgHandled(TRUE);                                                             \
-        func((TCHAR)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
+        func((UINT)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
         lResult = 0;                                                                     \
         if (IsMsgHandled())                                                              \
             return TRUE;                                                                 \
@@ -845,7 +845,7 @@
     if (uMsg == WM_DEADCHAR)                                                             \
     {                                                                                    \
         SetMsgHandled(TRUE);                                                             \
-        func((TCHAR)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
+        func((UINT)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
         lResult = 0;                                                                     \
         if (IsMsgHandled())                                                              \
             return TRUE;                                                                 \
@@ -856,7 +856,7 @@
     if (uMsg == WM_SYSKEYDOWN)                                                           \
     {                                                                                    \
         SetMsgHandled(TRUE);                                                             \
-        func((TCHAR)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
+        func((UINT)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
         lResult = 0;                                                                     \
         if (IsMsgHandled())                                                              \
             return TRUE;                                                                 \
@@ -867,7 +867,7 @@
     if (uMsg == WM_SYSKEYUP)                                                             \
     {                                                                                    \
         SetMsgHandled(TRUE);                                                             \
-        func((TCHAR)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
+        func((UINT)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
         lResult = 0;                                                                     \
         if (IsMsgHandled())                                                              \
             return TRUE;                                                                 \
@@ -878,7 +878,7 @@
     if (uMsg == WM_SYSCHAR)                                                              \
     {                                                                                    \
         SetMsgHandled(TRUE);                                                             \
-        func((TCHAR)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
+        func((UINT)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
         lResult = 0;                                                                     \
         if (IsMsgHandled())                                                              \
             return TRUE;                                                                 \
@@ -889,7 +889,7 @@
     if (uMsg == WM_SYSDEADCHAR)                                                          \
     {                                                                                    \
         SetMsgHandled(TRUE);                                                             \
-        func((TCHAR)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
+        func((UINT)wParam, (UINT)lParam & 0xFFFF, (UINT)((lParam & 0xFFFF0000) >> 16)); \
         lResult = 0;                                                                     \
         if (IsMsgHandled())                                                              \
             return TRUE;                                                                 \

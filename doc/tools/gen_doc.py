@@ -33,6 +33,12 @@ OVERRIDES = {
     "select":            ("impl", "用 poll 实现：Win32 的 fd_set 本来就是句柄数组 + 计数，正好对上 pollfd 数组；三组都为空时按 select 语义纯睡眠等待"),
     "PlaySoundA":        ("impl", "只支持文件播放（SND_MEMORY / SND_RESOURCE / SND_ALIAS 显式返回 FALSE），且一律异步：SND_SYNC 按 SND_ASYNC 处理。各后端的通道不同——linux/macOS/iOS 用播放线程（ALSA 或 aplay），Android/OHOS 转发 g_platformAPI.audio.playSound，wasm 从 wasm 文件系统读出 wav 交给页面实现的 Module.swinxAudioPlay（WebAudio；宿主未安装该钩子时返回 FALSE）；freertos 不编译本 API，引用即链接失败"),
     "PlaySoundW":        ("impl", "宽字符路径先转成 UTF-8 再复用 PlaySoundA，通道与 flag 语义同 A 版；NULL 是停止播放请求，直接透传"),
+    "GetFileVersionInfoSizeA": ("impl", "POSIX 上版本资源有两个来源：目标是 PE 文件时解析镜像里的资源段；目标不是 PE（本进程的 ELF/Mach-O，或已加载的共享库）时，windres 已把 .rc 编译成 COFF 数据链进映像，改由资源系统取 RT_VERSION。只认主程序与已加载模块，不会为了读版本去加载/卸载映像；两者都没有就返回 0"),
+    "GetFileVersionInfoSizeW": ("impl", "同 GetFileVersionInfoSizeA"),
+    "GetFileVersionInfoA": ("impl", "来源同 GetFileVersionInfoSizeA；dwHandle 是保留参数被忽略，dwLen 小于资源长度时按 Win32 惯例截断复制"),
+    "GetFileVersionInfoW": ("impl", "同 GetFileVersionInfoA"),
+    "VerQueryValueA":    ("impl", "文本值转成 UTF-8 返回，长度是字节数（含结尾 0）；二进制值仍指向调用方的块。文本缓冲是 thread_local，有效期到本线程下一次 VerQueryValue"),
+    "VerQueryValueW":    ("impl", "文本值从资源里的 UTF-16 解码到本地 WCHAR（POSIX 上 4 字节）后返回，长度是字符数（含结尾 0），与 Win32 的字节口径不同；文本缓冲是 thread_local，有效期到本线程下一次 VerQueryValue，调用方要立即拷走"),
     "WSAEventSelect":    ("impl", "后台线程 20ms 轮询就绪位并 SetEvent；同时把套接字切成非阻塞（这是接口契约，不是副作用）"),
     # ---- swinx 私有扩展（Win32 没有同名 API；扫描器只看函数体，会把里面的错误码名当成 not-implemented 标记）----
     "SwinxPickFileAsyncA": ("impl", "异步文件选择（Win32 无同名 API，只有 A 版）：返回 1 表示请求已受理，结果一律经 pfnDone 给出 —— 桌面/iOS 的本地对话框本来就阻塞，回调在返回之前内联执行；wasm 的回调稍后在浏览器主线程上执行（浏览器不能在这次 JS→wasm 调用里阻塞等 change 事件）。返回 0 表示请求未发起，原因见 GetLastError，pfnDone 不会被调用。nResult 1=已选中 / 0=取消 / -1=失败（含本平台显式拒绝该能力，裸金属与移动端就是这一条内联拒绝路径）。路径只在回调期间有效且不回写调用方的 p->lpstrFile（异步返回时那块缓冲可能已经不在）。多选、wasm 上的 SAVE/FOLDER、以及宿主没装 Module.swinxPickFile 都是显式拒绝（ERROR_CALL_NOT_IMPLEMENTED），不是漏实现"),
@@ -78,6 +84,8 @@ OVERRIDES = {
     "GetMenuCheckMarkDimensions": ("impl", "低字宽、高字高，直接转发 GetSystemMetrics(SM_CXMENUCHECK/SM_CYMENUCHECK)；CMenu 用低字作为左侧复选标记槽宽度基准并据此缩放自绘勾/单选圆点（owner-draw 路径则把 MF_CHECKED 转成 ODS_CHECKED 交给上层），SetMenuItemBitmaps 恒返回 FALSE 故没有真实位图"),
     "SetMenuItemBitmaps":      ("stub", "恒返回 FALSE，不支持菜单项位图"),
     "SetStretchBltMode":       ("stub", "两个后端都只返回 COLORONCOLOR：拉伸采样由 cairo / CoreGraphics 决定，没有可切换的拉伸算法；调用方设置的黑白/颜色模式不会被记住"),
+    "UpdateLayeredWindow":     ("impl", "把源位图按逐像素 alpha 合成进窗口画布（单份实现在 src/layeredwindow.cpp，cairo / CoreGraphics / Canvas2D 三个后端共用，因为它只依赖 BitBlt / AlphaBlend 等 GDI 公开面）。只支持 ULW_ALPHA，ULW_COLORKEY / ULW_OPAQUE 显式返回 FALSE；目标画布带 alpha（合成器环境的 ARGB 窗口）时保留源图 alpha 交给合成器，24 位窗口没有透明度可表达，按 Win32 观感把颜色预乘到黑底。freertos 端口在 sysapi.cpp 里是同名空桩（恒 FALSE）"),
+    "UpdateLayeredWindowIndirect": ("impl", "同 UpdateLayeredWindow，额外支持 prcDirty 只重画失效区、以及 pptDst/psize 移动缩放窗口（仅在真正变化时调用 SetWindowPos）"),
     "SetWindowExtEx":          ("stub", "恒返回 FALSE，不支持窗口坐标 extents 变换"),
     "TerminateThread":         ("stub", "恒返回 0，不强制终止线程（Win32 本身也强烈不建议使用）"),
     # ---- 备注补充（级别不变） ----

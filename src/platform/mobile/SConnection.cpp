@@ -288,11 +288,29 @@ UINT SConnection::MapVirtualKey(UINT uCode, UINT uMapType) const
     case MAPVK_VSC_TO_VK_EX:
         return uCode;
     case MAPVK_VK_TO_CHAR:
-        if (uCode >= 'A' && uCode <= 'Z')
+    {
+        // 不含修饰键时的 Unshifted 字符（US 布局）。SOUI 的
+        // SAccelerator::GetKeyName 依赖它显示标点类快捷键（'=' ';' 等），
+        // 只处理字母/数字会让热键控件文本为空、高度塌成边框。
+        if ((uCode >= 'A' && uCode <= 'Z') || (uCode >= '0' && uCode <= '9'))
             return uCode;
-        if (uCode >= '0' && uCode <= '9')
-            return uCode;
-        return 0;
+        switch (uCode)
+        {
+        case VK_SPACE:      return ' ';
+        case VK_OEM_1:      return ';';
+        case VK_OEM_PLUS:   return '=';
+        case VK_OEM_COMMA:  return ',';
+        case VK_OEM_MINUS:  return '-';
+        case VK_OEM_PERIOD: return '.';
+        case VK_OEM_2:      return '/';
+        case VK_OEM_3:      return '`';
+        case VK_OEM_4:      return '[';
+        case VK_OEM_5:      return '\\';
+        case VK_OEM_6:      return ']';
+        case VK_OEM_7:      return '\'';
+        default:            return 0;
+        }
+    }
     default:
         return 0;
     }

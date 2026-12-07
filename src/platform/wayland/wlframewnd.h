@@ -61,6 +61,11 @@ void SwinxWlFrameSetTitle(HWND hFrame, LPCSTR lpszTitle);
  * 当前 dwStyle，这里复位已隐藏按钮的按下/悬停态并重画标题栏。 */
 void SwinxWlFrameOnContentStyleChanged(HWND hFrame);
 
+/* 合成器回告 xdg_toplevel 状态（SWINX_WL_TOPSTATE_*）后调用：状态已经写进
+ * surface 缓存，这里只负责重画 CSD 标题栏（最大化时按钮画成还原）。configure
+ * 只改尺寸时不会自然触发本窗 WM_PAINT，必须主动刷一次。 */
+void SwinxWlFrameOnTopStateChanged(HWND hFrame);
+
 /* frame 被装饰的内容窗（没有则 0）。 */
 HWND SwinxWlFrameContent(HWND hFrame);
 

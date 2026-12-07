@@ -1977,7 +1977,9 @@ void SConnection::SetWindowVisible(HWND hWnd, _Window *wndObj, bool bVisible, in
         showNsWindow(hWnd,SW_SHOW);
         wndObj->dwStyle |= WS_VISIBLE;
         InvalidateRect(hWnd, nullptr, TRUE);
-        if (nCmdShow != SW_SHOWNOACTIVATE && nCmdShow != SW_SHOWNA && !(wndObj->dwStyle & WS_CHILD) && wndObj->mConnection->GetActiveWnd() == 0)
+        if (nCmdShow != SW_SHOWNOACTIVATE && nCmdShow != SW_SHOWNA
+            && !(GetWindowLongPtrA(hWnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE)
+            && !(wndObj->dwStyle & WS_CHILD) && wndObj->mConnection->GetActiveWnd() == 0)
             SetActiveWindow(hWnd);
     }
     else

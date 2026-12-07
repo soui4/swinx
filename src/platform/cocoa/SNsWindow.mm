@@ -7,6 +7,7 @@
 #include <set>
 #include <mutex>
 #include <assert.h>
+#include <dlfcn.h>
 #include <windows.h>
 #include "SNsWindow.h"
 #include "SConnection.h"
@@ -23,6 +24,33 @@
 #undef interface    //interface is keyword usedd in macos sdk.
 #include <imm.h>     // ImmGetContext/ImmGetCandidateWindow 等 IME 接口
 #define kLogTag "SNsWindow"
+
+/* macOS 只允许前台应用修改系统光标，非激活应用的 [NSCursor set] 会被忽略。
+ * IME 的状态栏/候选窗属于 WS_EX_NOACTIVATE 面板，用户在其他应用里输入时
+ * 本进程不激活，却需要像 Win32 一样在拖动区域显示 sizeall 光标。
+ * SetsCursorInBackground 是 SkyLight(CGS) 的连接属性（自 10.5 起被大量
+ * 后台工具使用），打开后本进程在非激活状态下设置光标也生效。这里用
+ * dlopen/dlsym 延迟解析，符号不存在时保持系统默认行为。 */
+static void swinxEnableCursorInBackground()
+{
+    static bool s_bTried = false;
+    if (s_bTried)
+        return;
+    s_bTried = true;
+    void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+    if (!h)
+        return;
+    typedef int (*FnDefaultConnection)(void);
+    typedef CGError (*FnSetConnectionProperty)(int, int, CFStringRef, CFTypeRef);
+    FnDefaultConnection defaultConnection =
+        (FnDefaultConnection)dlsym(h, "_CGSDefaultConnection");
+    FnSetConnectionProperty setConnectionProperty =
+        (FnSetConnectionProperty)dlsym(h, "CGSSetConnectionProperty");
+    if (!defaultConnection || !setConnectionProperty)
+        return;
+    int cid = defaultConnection();
+    setConnectionProperty(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+}
 
 // 多显示器坐标辅助函数（定义在文件后部 hwndFromPoint 附近），供
 // scrollWheel 等位于 @implementation 早期的方法使用。实现见同文件后部，
@@ -312,6 +340,23 @@ static void RevertNSRect(NSScreen *screen __attribute__((unused)), BOOL fullscre
     r->origin.y = h1 - r->origin.y - r->size.height;
 }
 
+/* SOUI/WM_SIZE 的矩形是客户区（Win 坐标：物理像素、左上原点、y 向下），而
+ * NSWindow 的 setFrame: 收的是含标题栏的 frame。直接把客户区尺寸交给 setFrame:
+ * 每回写一次就会丢一次标题栏高度，表现为拖上下边缘想拉高反而变矮、且只有 Y
+ * 受影响（宽度没有标题栏可扣）。统一经 frameRectForContentRect: 由 AppKit 按
+ * 当前 styleMask 换算外框。rcWin 为物理像素、Win 坐标的客户区矩形。 */
+static NSRect SwinxNSFrameRectForWinContent(NSRect rcWin, NSScreen *screen, NSWindow *window)
+{
+    const CGFloat k = [screen backingScaleFactor];
+    NSRect rcContent = rcWin;
+    rcContent.origin.x /= k;
+    rcContent.origin.y /= k;
+    rcContent.size.width /= k;
+    rcContent.size.height /= k;
+    ConvertNSRect(screen, FALSE, &rcContent); // Win 左上原点 -> Cocoa 左下原点
+    return [window frameRectForContentRect:rcContent];
+}
+
 
 class SNsWindowMgr{
 public:
@@ -359,8 +404,15 @@ BOOL IsNsWindow(HWND hWnd){
     -(void)setSizeingMark:(BOOL) bSizeing;
 @end
 
+// 宿主 NSWindow 的显式所有权契约：releasedWhenClosed 关闭后，AppKit 不再
+// 自释放窗口，由 swinx 的创建/销毁路径显式持有和归还一份引用。
+@protocol SwinxHostWindowOwnership <NSObject>
+- (void)retainHostOwnership;
+- (void)releaseHostOwnership;
+@end
+
 // 自定义窗口类
-@interface SNsWindowHost : NSWindow<NSWindowDelegate,MouseCapture, SizeingMark>
+@interface SNsWindowHost : NSWindow<NSWindowDelegate,MouseCapture, SizeingMark, SwinxHostWindowOwnership>
 - (instancetype)initWithContentRect : (NSRect)contentRect 
 styleMask:(NSWindowStyleMask)styleMask 
 backing:(NSBackingStoreType)backingType 
@@ -373,7 +425,7 @@ defer:(BOOL)flag;
 @end
 
 // 自定义窗口类
-@interface SNsPanelHost : NSPanel<NSWindowDelegate,MouseCapture, SizeingMark>
+@interface SNsPanelHost : NSPanel<NSWindowDelegate,MouseCapture, SizeingMark, SwinxHostWindowOwnership>
 - (instancetype)initWithContentRect : (NSRect)contentRect 
 styleMask:(NSWindowStyleMask)styleMask 
 backing:(NSBackingStoreType)backingType 
@@ -405,6 +457,8 @@ defer:(BOOL)flag;
 - (BOOL)isImeEnabled;
 - (void)setImeEnabled:(BOOL)bEnabled;
 - (void)setGLDirect:(BOOL)bDirect;
+/* 让非激活应用状态下的窗口也能收到 mouseMoved（见实现处说明）。 */
+- (void)enableInactiveMouseTracking;
 @end
 
 @implementation SNsWindow{
@@ -424,6 +478,8 @@ defer:(BOOL)flag;
     IDataObject *_doDragging;
     DWORD _dwDragEffect;
     NSTextInputContext *_textInputContext;
+    NSTrackingArea *m_trackingArea;
+    CGFloat m_fWheelAccum; /**< 精确滚动的亚像素累积（见 scrollWheel:） */
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect withListener:(SConnBase*)listener withParent:(HWND)hParent withDblClick:(BOOL)bAutoDblClick{
@@ -452,6 +508,8 @@ defer:(BOOL)flag;
     _doDragging = nil;
     _dwDragEffect = DROPEFFECT_NONE;
     m_bIsImeEnabled = TRUE;
+    m_trackingArea = nil;
+    m_fWheelAccum = 0;
     SNsWindow *parent = getNsWindow(hParent);
     if (parent) {
       [parent addSubview:self];
@@ -834,6 +892,24 @@ defer:(BOOL)flag;
     [self onMouseEvent:theEvent withMsgId:WM_MOUSELEAVE];
 }
 
+/* 非激活应用默认收不到 mouseMoved：IME 的状态栏/候选窗是 WS_EX_NOACTIVATE
+ * 面板，用户在其他应用里输入时本进程并不激活，这些窗口收不到 WM_MOUSEMOVE，
+ * SOUI 的 hover 高亮与 mouse cursor 都不会更新；而 Windows 上
+ * WS_EX_NOACTIVATE 窗口照常收到 WM_MOUSEMOVE。
+ * NSTrackingActiveAlways 的跟踪区让非激活应用也能收到 mouseMoved，
+ * NSTrackingInVisibleRect 让矩形自动跟随视图尺寸，无需处理 resize。 */
+- (void)enableInactiveMouseTracking{
+    if (m_trackingArea)
+        return;
+    NSTrackingAreaOptions options = NSTrackingMouseMoved | NSTrackingActiveAlways
+        | NSTrackingInVisibleRect;
+    m_trackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                  options:options
+                                                    owner:self
+                                                 userInfo:nil];
+    [self addTrackingArea:m_trackingArea];
+}
+
 - (SHORT) getKeyModifiers{
     return ConvertNSEventFlagsToWindowsFlags(m_modifierFlags);
 }
@@ -841,12 +917,46 @@ defer:(BOOL)flag;
 - (void)scrollWheel:(NSEvent *)event{
     CGFloat deltaY = [event scrollingDeltaY];  // 垂直滚动量
     CGFloat deltaX = [event scrollingDeltaX];  // 水平滚动量
-    short delta = ([self getKeyModifiers] & NSEventModifierFlagOption) ?(short)deltaX:(short)deltaY;
+    BOOL bPrecise = [event hasPreciseScrollingDeltas];
+    // Option 切换滚动的轴（与系统惯例一致）。旧代码拿 Windows 的 MK_* 去和
+    // NSEventModifierFlagOption 相与，永远为 0，横轴滚动一直没生效。
+    BOOL bHorz = ([event modifierFlags] & NSEventModifierFlagOption) != 0;
+    CGFloat fDelta = bHorz ? deltaX : deltaY;
+
+    UINT mods = (UINT)[self getKeyModifiers];
+    short delta = 0;
+    if (bPrecise)
+    {
+        // 精确设备（触控板 / Magic Mouse）：delta 单位是"点"，一次手势会以
+        // 60~120Hz 连发几十个事件，单次量常常不足 1 点。这里换算成 SOUI 的物理
+        // 像素（1 点 = scale 像素）后按像素滚，手感才和系统其它滚动区域一致。
+        // 绝不能乘 120 当"行"用：一行是 scrollSpeed 像素（本设置页 100），一个
+        // 事件就能滚十几行，既飞又让滚动视图做十几次全量重排。
+        float scale = self.window ? [self.window backingScaleFactor] : 1.0f;
+        m_fWheelAccum += fDelta * scale;
+        // 向零取整，负数（向上滚）同样处理
+        int nWhole = (int)m_fWheelAccum;
+        if (nWhole == 0)
+            return; // 还不够一个像素，攒到下一个事件
+        m_fWheelAccum -= nWhole;
+        if (nWhole > 30000)
+            nWhole = 30000;
+        else if (nWhole < -30000)
+            nWhole = -30000;
+        delta = (short)nWhole;
+        mods |= MK_PRECISE_SCROLL;
+    }
+    else
+    {
+        m_fWheelAccum = 0;
+        delta = (short)(fDelta * WHEEL_DELTA);
+    }
+
     NSPoint location = [NSEvent mouseLocation];
     POINT ptWin;
     swinxNsWinPointFromCocoa(location, &ptWin);
 
-    WPARAM wParam = MAKEWPARAM([self getKeyModifiers], (short)(delta * 120));
+    WPARAM wParam = MAKEWPARAM(mods, delta);
     LPARAM lParam = MAKELPARAM(ptWin.x, ptWin.y);
     // 发送到 Windows 窗口
     m_pListener->OnNsEvent(m_hWnd, WM_MOUSEWHEEL, wParam, lParam);
@@ -1451,6 +1561,7 @@ static id SwinxNsHostAccHitTest(NSWindow *window, NSPoint point)
         NSRect m_defSize;
         SNsWindow *m_pCapture;
         NSView * m_pHover;
+        void *m_hostWindowRaw; // 本窗口对象的 +1 所有权（CFBridgingRetain），由 closeNsWindow 归还
 }
 
 - (instancetype)initWithContentRect : (NSRect)contentRect
@@ -1462,6 +1573,9 @@ defer:(BOOL)flag
                             styleMask:styleMask
                               backing:backingType
                                 defer:flag];
+    // ARC 下不能依赖 releasedWhenClosed 的自释放：close 只应由 AppKit 做状态
+    // 清理，对象生命周期交给 createNsHostWindow 取得的 +1 引用精确管理。
+    [self setReleasedWhenClosed:NO];
     [self setAcceptsMouseMovedEvents:YES];
     [self setLevel:(NSWindowLevel)NSNormalWindowLevel];
     [self setDelegate:self];
@@ -1475,6 +1589,7 @@ defer:(BOOL)flag
     m_bZoomed = FALSE;
     m_pCapture = nil;
     m_pHover = nil;
+    m_hostWindowRaw = NULL;
     return self;
 }
 
@@ -1607,7 +1722,7 @@ defer:(BOOL)flag
                 break;
         }
     }
-    else if(event.type==NSEventTypeLeftMouseUp || event.type==NSEventTypeRightMouseUp || event.type==NSEventTypeOtherMouseDragged ){
+    else if(event.type==NSEventTypeLeftMouseUp || event.type==NSEventTypeRightMouseUp || event.type==NSEventTypeOtherMouseUp ){
         NSView *view = m_pCapture?m_pCapture:[self.contentView hitTest:event.locationInWindow];
         if(!view){
             [super sendEvent:event];
@@ -1681,8 +1796,26 @@ defer:(BOOL)flag
     [self makeFirstResponder:nil];
     [self setContentView:nil];
     [self setDelegate:nil];
+    // releasedWhenClosed 已在 init 中关闭：super close 只做 AppKit 状态清理，
+    // 不会释放对象。必须调用它，否则窗口内部状态与窗口列表不会正常收尾；
+    // 对象本身由 closeNsWindow 的 releaseHostOwnership 精确归还。
     [self orderOut:nil];
-    [self update];
+    [super close];
+}
+
+// 取宿主窗口的 +1 所有权，交给 swinx 的窗口销毁路径显式归还。
+// releasedWhenClosed=NO 后 AppKit 不再自释放，这份引用是唯一显式所有权。
+- (void)retainHostOwnership {
+    if (!m_hostWindowRaw)
+        m_hostWindowRaw = (void *)CFBridgingRetain(self);
+}
+
+- (void)releaseHostOwnership {
+    void *raw = m_hostWindowRaw;
+    if (!raw)
+        return;
+    m_hostWindowRaw = NULL;
+    CFBridgingRelease(raw);
 }
 
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
@@ -1739,7 +1872,12 @@ defer:(BOOL)flag
 }
 
 - (void)setFrame:(NSRect)frameRect display:(BOOL)flag{
-    if(m_bSizing)
+    /* 这里只能挡「原生全屏过渡」：AppKit 在过渡期间逐帧改矩形，外部再改会互相干扰。
+     * 不能同时判 m_bSizing —— 它是 setNsWindowSize 用来抑制 delegate 回写的标志，
+     * 而 setNsWindowSize 恰好是「先 setSizeingMark:TRUE 再 setFrame:」，两者一起判
+     * 等于把 SOUI 主动发起的每一次改尺寸都丢掉，NSWindow 永远停在创建时的尺寸
+     * （macOS 上 tooltip 换成更长的文案时，窗口不变宽，文字被裁）。 */
+    if(m_bInFsTransition)
         return;
     [super setFrame:frameRect display:flag];
 }
@@ -1911,6 +2049,7 @@ defer:(BOOL)flag
         NSRect m_defSize;
         SNsWindow *m_pCapture;
         NSView * m_pHover;
+        void *m_hostWindowRaw; // 本窗口对象的 +1 所有权（CFBridgingRetain），由 closeNsWindow 归还
 }
 
 - (instancetype)initWithContentRect : (NSRect)contentRect 
@@ -1922,6 +2061,8 @@ defer:(BOOL)flag
                             styleMask:styleMask 
                               backing:backingType
                                 defer:flag];
+    // 与 SNsWindowHost 一致：关闭 releasedWhenClosed，生命周期由 swinx 显式管理。
+    [self setReleasedWhenClosed:NO];
     [self setAcceptsMouseMovedEvents:YES];
     [self setLevel:(NSWindowLevel)NSNormalWindowLevel];
     [self setDelegate:self];
@@ -1933,6 +2074,7 @@ defer:(BOOL)flag
     m_bZoomed = FALSE;
     m_pCapture = nil;
     m_pHover = nil;
+    m_hostWindowRaw = NULL;
     return self;
 }
 
@@ -1944,10 +2086,9 @@ defer:(BOOL)flag
 }
 
 -(BOOL)setCapture:(SNsWindow *)pWin{
+    if (m_pCapture==pWin)
         return TRUE;
-    if (eventMonitor) 
-        return FALSE;
-    if(m_pCapture!=nil)
+    if (eventMonitor || m_pCapture)
         return FALSE;
     m_pCapture = pWin;
 
@@ -2015,11 +2156,10 @@ defer:(BOOL)flag
 }
 
 -(void) dealloc {
-    //SLOG_STMI()<<"Dealloc SNsPanelHost, self="<<self;
+    SLOG_STMI()<<"hjx dealloc SNsPanelHost, self="<<(long long)self;
 }
 
 -(BOOL)releaseCapture:(SNsWindow *)pWin{
-        return TRUE;
     if(m_pCapture != pWin)
         return FALSE;
     if (!eventMonitor) 
@@ -2065,7 +2205,7 @@ defer:(BOOL)flag
                 break;
         }
     }
-    else if(event.type==NSEventTypeLeftMouseUp || event.type==NSEventTypeRightMouseUp || event.type==NSEventTypeOtherMouseDragged ){
+    else if(event.type==NSEventTypeLeftMouseUp || event.type==NSEventTypeRightMouseUp || event.type==NSEventTypeOtherMouseUp ){
         NSView *view = m_pCapture?m_pCapture:[self.contentView hitTest:event.locationInWindow];
         if(!view){
             [super sendEvent:event];
@@ -2102,6 +2242,18 @@ defer:(BOOL)flag
         [m_pCapture mouseMoved:(NSEvent *)event];
         return;
     }
+    // dockbar float 等场景：拖动过程中鼠标捕获被转移到新窗口，但 AppKit 仍把
+    // 拖动事件派发给 mouseDown 起源的原窗口。这里把事件转发给持有全局捕获的
+    // 视图（位于其他窗口），保证跨窗口的拖动不中断。
+    SConnection *conn = SConnMgr::instance()->getConnection(0, 0);
+    HWND hCap = conn ? conn->GetCapture() : NULL;
+    if (hCap) {
+        SNsWindow *capView = getNsWindow(hCap);
+        if (capView && capView.window && capView.window != self) {
+            [capView mouseMoved:(NSEvent *)event];
+            return;
+        }
+    }
     NSView * pHover = [self.contentView hitTest:event.locationInWindow];
     if(m_pHover != pHover){
         if(m_pHover){
@@ -2127,8 +2279,26 @@ defer:(BOOL)flag
     [self makeFirstResponder:nil];
     [self setContentView:nil];
     [self setDelegate:nil];
+    // releasedWhenClosed 已在 init 中关闭：super close 只做 AppKit 状态清理，
+    // 不会释放对象。必须调用它，否则窗口内部状态与窗口列表不会正常收尾；
+    // 对象本身由 closeNsWindow 的 releaseHostOwnership 精确归还。
     [self orderOut:nil];
-    [self update];
+    [super close];
+}
+
+// 取宿主窗口的 +1 所有权，交给 swinx 的窗口销毁路径显式归还。
+// releasedWhenClosed=NO 后 AppKit 不再自释放，这份引用是唯一显式所有权。
+- (void)retainHostOwnership {
+    if (!m_hostWindowRaw)
+        m_hostWindowRaw = (void *)CFBridgingRetain(self);
+}
+
+- (void)releaseHostOwnership {
+    void *raw = m_hostWindowRaw;
+    if (!raw)
+        return;
+    m_hostWindowRaw = NULL;
+    CFBridgingRelease(raw);
 }
 
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
@@ -2192,13 +2362,24 @@ defer:(BOOL)flag
 }
 
 - (void)setFrame:(NSRect)frameRect display:(BOOL)flag{
-    if(m_bSizing)
+    /* 这里只能挡「原生全屏过渡」：AppKit 在过渡期间逐帧改矩形，外部再改会互相干扰。
+     * 不能同时判 m_bSizing —— 它是 setNsWindowSize 用来抑制 delegate 回写的标志，
+     * 而 setNsWindowSize 恰好是「先 setSizeingMark:TRUE 再 setFrame:」，两者一起判
+     * 等于把 SOUI 主动发起的每一次改尺寸都丢掉，NSWindow 永远停在创建时的尺寸
+     * （macOS 上 tooltip 换成更长的文案时，窗口不变宽，文字被裁）。 */
+    if(m_bInFsTransition)
         return;
     [super setFrame:frameRect display:flag];
 }
 
 - (BOOL)canBecomeKeyWindow {
-    return NO;
+    /* 状态栏、候选窗、菜单都是 NSWindowStyleMaskNonactivatingPanel
+     * （WS_EX_NOACTIVATE）。配合 becomesKeyOnlyIfNeeded=YES：普通点击
+     * 不会让面板成为 key window（内容视图没有 needsPanelToBecomeKey），
+     * 因此既不会抢走编辑器的 key window，也不会激活宿主进程。
+     * 如果这里返回 NO，AppKit 反而会把点击当成“激活本应用”来处理，
+     * 编辑器随即失焦，输入法收到 FOCUS 0，菜单闪一下就被关掉。 */
+    return YES;
 }
 
 /* VoiceOver 鼠标跟随的命中查询到达窗口层：显式转发给内容视图 */
@@ -2342,12 +2523,28 @@ static void createNsHostWindow(SNsWindow *nswindow, HWND hWnd){
     ConvertNSRect(screen, FALSE, &rect);
     NSWindow *host=nil;
     if(dwExStyle & WS_EX_NOACTIVATE)
-        host = [[SNsPanelHost alloc] initWithContentRect:rect styleMask:styleMask backing:NSBackingStoreBuffered defer:NO];
+    {
+        SNsPanelHost *panel = [[SNsPanelHost alloc] initWithContentRect:rect styleMask:styleMask backing:NSBackingStoreBuffered defer:NO];
+        /* 状态栏/候选窗/菜单只在点击时响应鼠标，不需要键盘焦点。
+         * becomesKeyOnlyIfNeeded=YES 让面板仅在视图确实需要键盘时成为 key，
+         * 普通点击既不抢 key window，也不会触发宿主进程激活。 */
+        [panel setBecomesKeyOnlyIfNeeded:YES];
+        host = panel;
+    }
     else
         host = [[SNsWindowHost alloc] initWithContentRect:rect styleMask:styleMask backing:NSBackingStoreBuffered defer:NO];
+    // releasedWhenClosed 已在宿主 init 中关闭，AppKit 不再自释放窗口。
+    // 显式 +1 保证函数返回后（ARC 局部强引用已释放）窗口仍存活，直到
+    // closeNsWindow 在销毁路径中通过 releaseHostOwnership 精确归还。
+    [(id<SwinxHostWindowOwnership>)host retainHostOwnership];
     [host setContentView:nswindow];
     [host setAnimationBehavior:NSWindowAnimationBehaviorNone];
     assert(nswindow.window != nil);
+    if (dwExStyle & WS_EX_NOACTIVATE)
+    {
+        swinxEnableCursorInBackground();
+        [nswindow enableInactiveMouseTracking];
+    }
     if(dwExStyle & WS_EX_TOPMOST){
         [host setLevel:NSFloatingWindowLevel];
     }
@@ -2363,8 +2560,11 @@ static void createNsHostWindow(SNsWindow *nswindow, HWND hWnd){
     //update alpha and msg transparent
     [nswindow setAlpha:[nswindow getAlpha]];
 
+    // 仅 WS_CHILD 窗口才挂成父窗口的子窗口。WS_POPUP 的 GetParent() 返回的是
+    // owner（状态栏/菜单窗口），若也 addChildWindow，owner 失焦被隐藏时 AppKit
+    // 会把弹出窗口一起移出屏幕（设置窗口“闪一下消失”的根因）。
     HWND hParent = GetParent(hWnd);
-    if(hParent){
+    if(hParent && (GetWindowLongPtr(hWnd, GWL_STYLE) & WS_CHILD)){
         SNsWindow * pParent = getNsWindow(hParent);
         if(pParent){
             [pParent.window addChildWindow:host ordered:NSWindowAbove];
@@ -2385,6 +2585,27 @@ extern "C" void* getAppleHostWindow(HWND hWnd){
     if(!win)
         return nullptr;
     return (__bridge void*)win;
+}
+}
+
+/* 原生客户区尺寸探针：SWINX 的 GetClientRect 读的是 wndObj->rc 缓存，
+ * 无法暴露「把客户区尺寸塞进 setFrame:」这类 frame/content 口径错误。
+ * 供 GUI 回归用例核对 AppKit 实际客户区；返回物理像素。 */
+extern "C" BOOL swinxAppleGetContentSize(HWND hWnd, int *pcx, int *pcy)
+{
+@autoreleasepool {
+    if (!IsWindow(hWnd) || !pcx || !pcy)
+        return FALSE;
+    SNsWindow *root = getNsWindow(hWnd);
+    NSWindow *win = root.window;
+    if (!win)
+        return FALSE;
+    NSRect content = [win contentRectForFrameRect:[win frame]];
+    NSScreen *screen = [win screen];
+    CGFloat scale = screen ? [screen backingScaleFactor] : 1.0;
+    *pcx = (int)(content.size.width * scale + 0.5);
+    *pcy = (int)(content.size.height * scale + 0.5);
+    return TRUE;
 }
 }
 
@@ -2430,8 +2651,13 @@ BOOL showNsWindow(HWND hWnd,int nCmdShow){
             }else if(nCmdShow == SW_SHOWMAXIMIZED){
                 [nswindow.window zoom:nil];
             }
-            if(nCmdShow == SW_SHOWNA || nCmdShow == SW_SHOWNOACTIVATE ||![nswindow.window canBecomeKeyWindow]){
-                [nswindow.window orderFront:nil];
+            if(nCmdShow == SW_SHOWNA || nCmdShow == SW_SHOWNOACTIVATE
+                ||(dwExStyle & WS_EX_NOACTIVATE) ||![nswindow.window canBecomeKeyWindow]){
+                // 输入法状态栏、候选窗、菜单都是 NOACTIVATE 窗口：必须用
+                // orderFrontRegardless 显示，走 makeKeyAndOrderFront 会激活宿主进程，
+                // 正在编辑的应用随之失焦，输入法就会关闭并隐藏状态栏
+                // （表现为右键状态栏菜单闪一下就消失、状态栏消失约 1 秒再出现）。
+                [nswindow.window orderFrontRegardless];
             }else{
                 [nswindow.window makeKeyAndOrderFront:nil];
                 [nswindow onActive:TRUE];//force active
@@ -2450,29 +2676,27 @@ BOOL setNsWindowPos(HWND hWnd, int x, int y){
     SNsWindow * nswindow = getNsWindow(hWnd);
     if(!nswindow)
         return FALSE;
-    NSRect rect = nswindow->m_rcPos;
-    rect.origin.x = x;
-    rect.origin.y = y;
-    nswindow->m_rcPos=rect;
+    nswindow->m_rcPos.origin.x = x;
+    nswindow->m_rcPos.origin.y = y;
     NSScreen *screen = getNsScreen(hWnd);
     float scale = [screen backingScaleFactor];
-    rect.origin.x /= scale;
-    rect.origin.y /= scale;
-    rect.size.width /= scale;
-    rect.size.height /= scale;
-
     if(IsRootView(nswindow)){
         if(nswindow.window != nil){
-            ConvertNSRect(screen, FALSE, &rect);
-            // 用受 m_bSizing 保护的 setFrame: 携带完整矩形（origin+size）。
-            // 不能用 setFrameOrigin：宿主发起的同步(updateWindowPosition)中
-            // m_rcPos 的 size 尚未更新（仍是全屏旧高度），ConvertNSRect 翻转
-            // 出错误的 y 会把窗口推到屏幕左下角，产生一帧闪现；
-            // setFrame:display: 在 m_bSizing=TRUE（宿主回写）时被覆写跳过，
-            // SOUI 主动调用（m_bSizing=FALSE）时正常执行。
-            [nswindow.window setFrame:rect display:YES];
+            /* 原生拖边框时 AppKit 已经改过 frame，m_rcPos.size 还是旧值。这里
+             * 必须取当前真实客户区尺寸：拿旧高度翻转 y、再把旧尺寸写回
+             * setFrame:，会把刚拖出来的高度又缩回去（垂直边拉高反而变矮）。 */
+            NSRect rcNow = [nswindow.window contentRectForFrameRect:[nswindow.window frame]];
+            nswindow->m_rcPos.size.width = rcNow.size.width * scale;
+            nswindow->m_rcPos.size.height = rcNow.size.height * scale;
+            NSRect frame = SwinxNSFrameRectForWinContent(nswindow->m_rcPos, screen, nswindow.window);
+            [nswindow.window setFrame:frame display:YES];
         }
     }else{
+        NSRect rect = nswindow->m_rcPos;
+        rect.origin.x /= scale;
+        rect.origin.y /= scale;
+        rect.size.width /= scale;
+        rect.size.height /= scale;
         [nswindow setFrameOrigin:rect.origin];
     }
     return TRUE;
@@ -2485,25 +2709,26 @@ BOOL setNsWindowSize(HWND hWnd, int cx, int cy){
     SNsWindow * nswindow = getNsWindow(hWnd);
     if(!nswindow)
         return FALSE;
-    NSRect rect = nswindow->m_rcPos;
-    rect.size.width = cx;
-    rect.size.height = cy;
-    nswindow->m_rcPos=rect;
+    nswindow->m_rcPos.size.width = cx;
+    nswindow->m_rcPos.size.height = cy;
 
     NSScreen *screen = getNsScreen(hWnd);
     float scale = [screen backingScaleFactor];
-    rect.origin.x /= scale;
-    rect.origin.y /= scale;
-    rect.size.width /= scale;
-    rect.size.height /= scale;
     if(IsRootView(nswindow)){
         if(nswindow.window != nil){
-            ConvertNSRect(screen, FALSE, &rect);
+            NSRect frame = SwinxNSFrameRectForWinContent(nswindow->m_rcPos, screen, nswindow.window);
+            // setSizeingMark 只用来抑制 windowDidResize/windowDidMove 把本次改矩形
+            // 再回写一遍 SOUI；setFrame:display: 不再看这个标志，否则 resize 会被丢掉。
             [(id<SizeingMark>)nswindow.window setSizeingMark:TRUE];
-            [nswindow.window setFrame:rect display:YES animate:NO];
+            [nswindow.window setFrame:frame display:YES animate:NO];
             [(id<SizeingMark>)nswindow.window setSizeingMark:FALSE];
         }
     }else{
+        NSRect rect = nswindow->m_rcPos;
+        rect.origin.x /= scale;
+        rect.origin.y /= scale;
+        rect.size.width /= scale;
+        rect.size.height /= scale;
         [nswindow setFrame:rect];
         [nswindow setNeedsDisplay:YES];
     }
@@ -2520,15 +2745,17 @@ void closeNsWindow(HWND hWnd)
 	if(pWin)
 	{
         BOOL bRoot = IsRootView(pWin);
-        if(bRoot && pWin.window){
-
-
-            if(pWin.window){
-                [pWin.window close];
-                SLOG_STMW()<<"hjx closeNsWindow: hWnd="<<hWnd;
-            }
+        // 先取出宿主窗口：close 会断开 contentView，之后 pWin.window 变为 nil。
+        // host 是 strong 局部变量，保证 releaseHostOwnership 归还所有权时窗口仍有效。
+        NSWindow *host = bRoot ? pWin.window : nil;
+        if(host){
+            [host close];
+            SLOG_STMW()<<"hjx closeNsWindow: hWnd="<<hWnd;
         }
         [pWin destroy];
+        // releasedWhenClosed=NO 后 AppKit 不会自释放窗口；这里归还
+        // createNsHostWindow 取得的 +1，使宿主 NSWindow 精确析构一次。
+        [(id<SwinxHostWindowOwnership>)host releaseHostOwnership];
         // 丢弃该窗口的无障碍元素树缓存（否则下次查询会用到已释放的 IAccessible）
         SwinxNsAccInvalidate(hWnd);
 	}else{
@@ -2916,6 +3143,18 @@ BOOL setNsForegroundWindow(HWND hWnd) {
         return FALSE;
     if(![nswindow.window isVisible]){
         return FALSE;
+    }
+    if(GetWindowLongPtrA(hWnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE)
+    {
+        /* 状态栏/候选窗/菜单/皮肤预览都是 WS_EX_NOACTIVATE，绝不能激活宿主进程。
+         * SOUI 的 SMenu::TrackPopupMenu 为了“点菜单外关闭菜单”会调用
+         * SetForegroundWindow(状态栏)；macOS 上 activateIgnoringOtherApps
+         * 会让正在编辑的应用失焦，IMK 随即 deactivateServer，宿主收到
+         * FOCUS 0 后 EndMenu 并隐藏状态栏——表现就是右键菜单闪一下消失、
+         * 状态栏消失约 1 秒再出现。关闭菜单改由 swinxBeginMenuTracking 的
+         * 全局事件监视负责，这里只需要把窗口提到本层级最前。 */
+        [nswindow.window orderFrontRegardless];
+        return TRUE;
     }
     SLOG_STMI()<<"setNsForegroundWindow: hWnd="<<nswindow->m_hWnd;
     [nswindow.window orderFront:nil];
@@ -3622,5 +3861,127 @@ BOOL isNsWindowMaximized(HWND hWnd){
             return [win window].isZoomed;
         }
         return FALSE;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 菜单模态循环期间的鼠标补发
+//
+// 状态栏、候选窗、菜单都是 WS_EX_NOACTIVATE 窗口（NSNonactivatingPanel），
+// 输入时宿主进程并不处于激活状态。AppKit 不会向非激活应用投递 mouseMoved，
+// 菜单项因此没有 hover 高亮；用户点到其它应用时本进程也收不到任何消息，
+// 菜单会一直留在屏幕上。这里在菜单跟踪期间挂一个全局事件监视（只监视鼠标
+// 事件，不需要辅助功能授权）：把其它应用收到的鼠标移动转成命中窗口的
+// WM_MOUSEMOVE，把落在其它应用上的按下转成 WM_CANCELMODE 结束菜单循环。
+static id s_menuEventMonitor = nil;
+static __weak NSWindow *s_menuHoverWindow = nil;
+static HWND s_menuTrackOwner = NULL;
+
+static NSEvent *menuMouseEventForWindow(NSWindow *window)
+{
+    NSPoint screenPt = [NSEvent mouseLocation];
+    NSPoint inWindow = [window convertPointFromScreen:screenPt];
+    return [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                              location:inWindow
+                         modifierFlags:[NSEvent modifierFlags]
+                             timestamp:[[NSProcessInfo processInfo] systemUptime]
+                          windowNumber:window.windowNumber
+                               context:nil
+                           eventNumber:0
+                            clickCount:0
+                              pressure:0.0];
+}
+
+static NSWindow *menuWindowAtScreenPoint(NSPoint point)
+{
+    for (NSWindow *window in [[NSApp windows] reverseObjectEnumerator])
+    {
+        if (!window.isVisible || window.alphaValue <= 0.01)
+            continue;
+        if (!NSPointInRect(point, window.frame))
+            continue;
+        if (![window.contentView isKindOfClass:[SNsWindow class]])
+            continue;
+        return window;
+    }
+    return nil;
+}
+
+static void menuUpdateHover(void)
+{
+    NSWindow *hit = menuWindowAtScreenPoint([NSEvent mouseLocation]);
+    if (hit != s_menuHoverWindow)
+    {
+        if (s_menuHoverWindow)
+            [s_menuHoverWindow mouseExited:menuMouseEventForWindow(s_menuHoverWindow)];
+        s_menuHoverWindow = hit;
+    }
+    if (hit)
+        [hit sendEvent:menuMouseEventForWindow(hit)];
+}
+
+static void menuHandleMonitoredEvent(NSEvent *event)
+{
+    // 注意：不能因为本应用处于激活状态就提前返回。全局监视只收到发给其它
+    // 应用的鼠标事件，即使宿主是 active（例如设置窗口打开时），用户点到其它
+    // 应用同样应该关闭菜单。
+    switch (event.type)
+    {
+    case NSEventTypeMouseMoved:
+        menuUpdateHover();
+        break;
+    case NSEventTypeLeftMouseDown:
+    case NSEventTypeRightMouseDown:
+    case NSEventTypeOtherMouseDown:
+        // 全局监视只会收到发给其它应用的按下事件，说明点到菜单外了。
+        if (s_menuTrackOwner)
+            PostMessageA(s_menuTrackOwner, WM_CANCELMODE, 0, 0);
+        break;
+    default:
+        break;
+    }
+}
+
+extern "C" void swinxBeginMenuTracking(HWND hMenu)
+{
+    s_menuTrackOwner = hMenu;
+    s_menuHoverWindow = nil;
+    if (s_menuEventMonitor)
+        return;
+    s_menuEventMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:
+        (NSEventMaskMouseMoved | NSEventMaskLeftMouseDown
+            | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown)
+        handler:^(NSEvent *event) {
+            if ([NSThread isMainThread])
+                menuHandleMonitoredEvent(event);
+            else
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    menuHandleMonitoredEvent(event);
+                });
+        }];
+}
+
+extern "C" void swinxEndMenuTracking(HWND hMenu)
+{
+    (void)hMenu;
+    if (s_menuEventMonitor)
+    {
+        [NSEvent removeMonitor:s_menuEventMonitor];
+        s_menuEventMonitor = nil;
+    }
+    s_menuHoverWindow = nil;
+    s_menuTrackOwner = NULL;
+}
+
+extern "C" void swinxMenuPumpHover()
+{
+    if (!s_menuTrackOwner)
+        return;
+    @autoreleasepool{
+        /* 菜单模态循环每 15ms 调一次。非激活应用既收不到 AppKit 的
+         * mouseMoved（事件被投给前台应用），全局监视也收不到落在本进程
+         * 窗口上的移动事件，所以菜单项的 hover / 子菜单弹出只能靠这里
+         * 按光标位置补发 WM_MOUSEMOVE。 */
+        menuUpdateHover();
     }
 }

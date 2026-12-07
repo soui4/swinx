@@ -127,6 +127,17 @@ RECT frameMinRect(HWND hFrame)
     return rc;
 }
 
+/* 方框字形统一由这一个函数画：都用 Rectangle() + 当前 pen 描边，保证最大化
+ * 与还原用同一种画笔。大框内部不填充（NULL_BRUSH），还原的后方框保留白色
+ * 实心，这样叠放时前框不会和后框的线条糊在一起。 */
+static void frameDrawGlyphBox(HDC hdc, int cx, int cy, int half, BOOL bFill)
+{
+    HBRUSH br = (HBRUSH)GetStockObject(bFill ? WHITE_BRUSH : NULL_BRUSH);
+    HBRUSH brOld = (HBRUSH)SelectObject(hdc, br);
+    Rectangle(hdc, cx - half, cy - half, cx + half, cy + half);
+    SelectObject(hdc, brOld);
+}
+
 void framePaint(HWND hFrame, FrameInfo *fi)
 {
     PAINTSTRUCT ps;
@@ -166,7 +177,11 @@ void framePaint(HWND hFrame, FrameInfo *fi)
         RECT rcMin = frameMinRect(hFrame);
         HPEN hGlyph = CreatePen(PS_SOLID, 1, bActive ? RGB(0x4A, 0x4A, 0x4A) : RGB(0x9A, 0x9A, 0x9A));
         HPEN hOldGlyph = (HPEN)SelectObject(hdc, hGlyph);
-        int n = frameBtnSize(hFrame) / 2;
+        /* 按钮点击区是 btnSize+6，字形半边长取 btnSize/2-2：方框四周留出一圈
+         * 可见边界，不再顶满整个按钮（96dpi 下 16px -> 12px）。 */
+        int n = frameBtnSize(hFrame) / 2 - 2;
+        if (n < 4)
+            n = 4;
         if (bHasMin)
         {
             if (fi && (fi->minDown || fi->minHot))
@@ -181,23 +196,31 @@ void framePaint(HWND hFrame, FrameInfo *fi)
         }
         if (bHasMax)
         {
-            if (fi && (fi->maxDown || fi->maxHot))
+            BOOL bDown = fi && fi->maxDown;
+            BOOL bHot = fi && fi->maxHot;
+            if (bDown || bHot)
             {
-                HBRUSH br = CreateSolidBrush(fi->maxDown ? RGB(0xC8, 0xC8, 0xC8) : RGB(0xDC, 0xDC, 0xDC));
+                HBRUSH br = CreateSolidBrush(bDown ? RGB(0xC8, 0xC8, 0xC8) : RGB(0xDC, 0xDC, 0xDC));
                 FillRect(hdc, &rcMax, br);
                 DeleteObject(br);
             }
-            unsigned int st = SwinxWlSurfaceGetState(SwinxWlSurfaceGet(hFrame));
             int xx = (rcMax.left + rcMax.right) / 2;
             int yy = (rcMax.top + rcMax.bottom) / 2;
+            /* 图标状态直接取 surface 缓存：点击时 SwinxWlSurfaceSetState 会乐
+             * 观写它，合成器 configure 再以最终状态覆盖。 */
+            unsigned int st = SwinxWlSurfaceGetState(SwinxWlSurfaceGet(hFrame));
             if (st & (SWINX_WL_TOPSTATE_MAXIMIZED | SWINX_WL_TOPSTATE_FULLSCREEN))
             {
-                Rectangle(hdc, xx - n - 2, yy - n + 2, xx + n - 2, yy + n + 2);
-                MoveToEx(hdc, xx - n, yy - n, NULL); LineTo(hdc, xx + n, yy - n);
-                LineTo(hdc, xx + n, yy + n); LineTo(hdc, xx - n, yy + n); LineTo(hdc, xx - n, yy - n);
+                /* 还原图标：左后小框 + 右前大框，和最大化走同一个绘制函数、
+                 * 同一支 pen；前框实心填充会盖掉重叠线段。 */
+                int nb = n - 2;
+                if (nb < 2)
+                    nb = 2;
+                frameDrawGlyphBox(hdc, xx - 2, yy - 2, nb, TRUE);
+                frameDrawGlyphBox(hdc, xx + 2, yy + 2, n, FALSE);
             }
             else
-                Rectangle(hdc, xx - n, yy - n, xx + n, yy + n);
+                frameDrawGlyphBox(hdc, xx, yy, n, FALSE);
         }
         SelectObject(hdc, hOldGlyph);
         DeleteObject(hGlyph);
@@ -262,15 +285,18 @@ void frameSysCommand(HWND hFrame, int cmd)
     SwinxWlSurface *s = SwinxWlSurfaceGet(hFrame);
     if (!s)
         return;
-    unsigned int st = SwinxWlSurfaceGetState(s);
     if (cmd == 1) // 最小化
         SwinxWlSurfaceSetState(s, SWINX_WL_TOPSTATE_MINIMIZED);
     else if (cmd == 2) // 最大化 / 还原
     {
-        if (st & (SWINX_WL_TOPSTATE_MAXIMIZED | SWINX_WL_TOPSTATE_FULLSCREEN))
-            SwinxWlSurfaceSetState(s, 0);
-        else
-            SwinxWlSurfaceSetState(s, SWINX_WL_TOPSTATE_MAXIMIZED);
+        /* 状态只看 surface 缓存这一份：SwinxWlSurfaceSetState 在发协议请求的
+         * 同时会乐观更新缓存，所以紧随其重画就能看到正确图标；configure 回
+         * 告再用合成器的最终状态覆盖它。不再另存一个按钮标志，避免两份状态
+         * 失同步导致"窗口已最大化但图标还是最大化"。 */
+        unsigned int st = SwinxWlSurfaceGetState(s);
+        BOOL bRestore = (st & (SWINX_WL_TOPSTATE_MAXIMIZED | SWINX_WL_TOPSTATE_FULLSCREEN)) ? TRUE : FALSE;
+        SwinxWlSurfaceSetState(s, bRestore ? 0 : SWINX_WL_TOPSTATE_MAXIMIZED);
+        InvalidateRect(hFrame, NULL, TRUE);
     }
 }
 
@@ -456,7 +482,7 @@ HWND SwinxWlFrameCreate(HWND hContent, LPCSTR lpszTitle,
         wc.cbWndExtra = 0;
         wc.hInstance = GetModuleHandleA(NULL);
         wc.hIcon = NULL;
-        wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
         wc.hbrBackground = NULL;
         wc.lpszMenuName = NULL;
         wc.lpszClassName = kWlFrameClass;
@@ -629,6 +655,17 @@ void SwinxWlFrameOnContentStyleChanged(HWND hFrame)
      * 统一清掉，最坏只是丢一次悬停高亮，下一次 WM_MOUSEMOVE 会重算。 */
     fi->minHot = fi->minDown = FALSE;
     fi->maxHot = fi->maxDown = FALSE;
+    if (IsWindow(hFrame))
+        InvalidateRect(hFrame, NULL, TRUE);
+}
+
+void SwinxWlFrameOnTopStateChanged(HWND hFrame)
+{
+    if (!frameInfoOf(hFrame))
+        return;
+    /* toplevel_configure 已经把合成器的最终状态写进 surface 缓存，按钮图标
+     * 直接从那里读。configure 本身不产生本窗 WM_PAINT（尺寸不变时尤其明显），
+     * 所以状态回告到这里无条件重画一次标题栏。 */
     if (IsWindow(hFrame))
         InvalidateRect(hFrame, NULL, TRUE);
 }

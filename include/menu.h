@@ -118,6 +118,9 @@ extern "C"
     int WINAPI GetMenuItemCount(HMENU hMenu);
 
     WINUSERAPI
+    BOOL WINAPI GetMenuItemRect(HWND hWnd, HMENU hMenu, UINT uItem, LPRECT lprcItem);
+
+    WINUSERAPI
     BOOL WINAPI InsertMenuA(HMENU hMenu, UINT uPosition, UINT uFlags, UINT_PTR uIDNewItem, LPCSTR lpNewItem);
 
     WINUSERAPI
@@ -172,7 +175,7 @@ extern "C"
     LONG WINAPI GetMenuCheckMarkDimensions(VOID);
 
     WINUSERAPI
-    BOOL WINAPI TrackPopupMenu(HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, CONST RECT *prcRect);
+    UINT WINAPI TrackPopupMenu(HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, CONST RECT *prcRect);
 
 /* return codes for WM_MENUCHAR */
 #define MNC_IGNORE  0
@@ -188,7 +191,7 @@ extern "C"
     typedef TPMPARAMS FAR *LPTPMPARAMS;
 
     WINUSERAPI
-    BOOL WINAPI TrackPopupMenuEx(HMENU, UINT, int, int, HWND, LPTPMPARAMS);
+    UINT WINAPI TrackPopupMenuEx(HMENU, UINT, int, int, HWND, LPTPMPARAMS);
 
 #define MNS_NOCHECK     0x80000000
 #define MNS_MODELESS    0x40000000
@@ -235,6 +238,12 @@ extern "C"
     BOOL WINAPI CheckMenuRadioItem(HMENU hmenu, UINT first, UINT last, UINT check, UINT flags);
 
     BOOL WINAPI EndMenu();
+
+    /* 菜单是否正处于模态跟踪中。菜单窗口会自己持有键盘焦点，宿主因此在
+     * 菜单弹出期间收到输入法焦点丢失——那不是用户切走了应用，不能据此
+     * 关闭菜单。 */
+    WINUSERAPI
+    BOOL WINAPI IsMenuTracking();
 
 #ifdef __cplusplus
 }

@@ -176,15 +176,7 @@ if(SOUI_ENABLE_CORE_LIB)
     set(SWINX_DEP_LIBS zlib_static ${SWINX_DEP_LIBS} CACHE INTERNAL "swinx_dep_libs")
 endif()
 install(TARGETS zlib_static
-    CONFIGURATIONS Release
-    RUNTIME DESTINATION bin/Release
-    LIBRARY DESTINATION lib/Release
-    ARCHIVE DESTINATION lib/Release
-)
-
-install(TARGETS zlib_static
-    CONFIGURATIONS Debug
-    RUNTIME DESTINATION bin/Debug
-    LIBRARY DESTINATION lib/Debug
-    ARCHIVE DESTINATION lib/Debug
+    RUNTIME DESTINATION bin/$<CONFIG>
+    LIBRARY DESTINATION lib/$<CONFIG>
+    ARCHIVE DESTINATION lib/$<CONFIG>
 )

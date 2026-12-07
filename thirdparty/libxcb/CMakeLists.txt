@@ -20,17 +20,9 @@ target_include_directories(libxcb PRIVATE ../sysinclude)
 set_target_properties(libxcb PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 install(TARGETS libxcb
-    CONFIGURATIONS Release
-    RUNTIME DESTINATION bin/Release
-    LIBRARY DESTINATION lib/Release
-    ARCHIVE DESTINATION lib/Release
-)
-
-install(TARGETS libxcb
-    CONFIGURATIONS Debug
-    RUNTIME DESTINATION bin/Debug
-    LIBRARY DESTINATION lib/Debug
-    ARCHIVE DESTINATION lib/Debug
+    RUNTIME DESTINATION bin/$<CONFIG>
+    LIBRARY DESTINATION lib/$<CONFIG>
+    ARCHIVE DESTINATION lib/$<CONFIG>
 )
 
 set_target_properties (libxcb PROPERTIES

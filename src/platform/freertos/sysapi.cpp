@@ -105,6 +105,13 @@ BOOL UpdateLayeredWindow(HWND hWnd, HDC hdcDst, POINT *pptDst, SIZE *psize, HDC 
     return FALSE;
 }
 
+BOOL UpdateLayeredWindowIndirect(HWND hWnd, const UPDATELAYEREDWINDOWINFO *pULWInfo)
+{
+    /* 同 UpdateLayeredWindow：没有分层窗口，明确失败让调用方走自己的降级路径 */
+    (void)hWnd; (void)pULWInfo;
+    return FALSE;
+}
+
 
 __time64_t _time64(__time64_t *t)
 {

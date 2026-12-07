@@ -130,6 +130,9 @@ BOOL IsUiWindow(HWND hWnd){
 
 - (instancetype)initWithFrame:(CGRect)frameRect withListener:(SConnBase*)listener withParent:(HWND)hParent withDblClick:(BOOL)bAutoDblClick;
 - (void)destroy;
+// 打破 SUIView ⇄ UIWindow 的持有环。关闭窗口和改父都必须先走这里，
+// 再由 destroy 归还 HWND 的 +1；顺序反了会让宿主窗口或视图残留。
+- (void)releaseHostWindow;
 - (void)onActive:(BOOL)isActive;
 - (void)setAlphaValue:(BYTE)byAlpha;
 - (BYTE)getAlphaValue;
@@ -237,7 +240,19 @@ BOOL IsUiWindow(HWND hWnd){
     CFBridgingRelease((void*)m_hWnd);
 }
 
+- (void)releaseHostWindow{
+    UIWindow *window = self.hostWindow;
+    if(!window)
+        return;
+    // 先断开 SUIView -> UIWindow，再摘除子视图断开 UIWindow -> SUIView。
+    // 强局部 window 保证整个过程中宿主窗口不会被提前析构。
+    self.hostWindow = nil;
+    window.hidden = YES;
+    [self removeFromSuperview];
+}
+
 - (void)dealloc{
+    SLOG_STMI()<<"hjx dealloc SUIView, hWnd="<<m_hWnd;
 }
 
 - (void)updateRect:(CGRect)rc{
@@ -979,6 +994,8 @@ static BOOL createUIWindow(SUIView *view){
     UIWindow *window = [[UIWindow alloc] initWithFrame:winRect];
     window.backgroundColor = [UIColor whiteColor];
     window.windowLevel = UIWindowLevelNormal;
+    // hostWindow 是 UIWindow 的唯一显式强引用；与 addSubview 形成有意引用环，
+    // 关闭/改父时必须由 releaseHostWindow 打破，否则视图或宿主窗口会残留。
     [window addSubview:view];
     view.frame = window.bounds;
     view.hostWindow = window;
@@ -1079,11 +1096,8 @@ void closeUiWindow(HWND hWnd)
     @autoreleasepool {
         SUIView *view = getUiView(hWnd);
         if(view){
-            if(view.hostWindow){
-                view.hostWindow.hidden = YES;
-                [view.hostWindow removeFromSuperview];
-                view.hostWindow = nil;
-            }
+            // 先打破 UIWindow 持有环并完成隐藏/摘除，再归还 HWND 的 +1。
+            [view releaseHostWindow];
             [view destroy];
         }
     }
@@ -1463,9 +1477,8 @@ BOOL setUiParent(HWND hWnd, HWND hParent){
         SUIView *parent = getUiView(hParent);
         if(!view)
             return FALSE;
-        if(view.hostWindow){
-            view.hostWindow = nil;
-        }
+        // 根视图改成子视图时同样要打破 UIWindow 持有环，否则旧宿主窗口残留。
+        [view releaseHostWindow];
         if(parent){
             [parent addSubview:view];
         }

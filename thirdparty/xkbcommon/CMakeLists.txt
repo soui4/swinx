@@ -67,15 +67,7 @@ set_target_properties (xkbcommon PROPERTIES
 
 # Install rules for static library
 install(TARGETS xkbcommon
-    CONFIGURATIONS Release
-    ARCHIVE DESTINATION lib/Release
-    LIBRARY DESTINATION lib/Release
-    RUNTIME DESTINATION bin/Release
-)
-
-install(TARGETS xkbcommon
-    CONFIGURATIONS Debug
-    ARCHIVE DESTINATION lib/Debug
-    LIBRARY DESTINATION lib/Debug
-    RUNTIME DESTINATION bin/Debug
+    RUNTIME DESTINATION bin/$<CONFIG>
+    LIBRARY DESTINATION lib/$<CONFIG>
+    ARCHIVE DESTINATION lib/$<CONFIG>
 )

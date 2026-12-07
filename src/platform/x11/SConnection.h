@@ -313,15 +313,23 @@ public:
     HMONITOR GetScreen(DWORD dwFlags) const;
     void updateWindow(HWND hWnd, const RECT &rc);
     void commitCanvas(HWND hWnd, const RECT &rc);
+
+    /* ---- 服务端后备存储：一帧 = 一次 CopyArea ------------------------------
+     * 每个窗口的画布不直接画到窗口可绘制对象上，而是画在**该窗口自己的**一块
+     * X pixmap 上（WndPlatformData::backing，见 wndplatform.h）；一帧结束时
+     * commitCanvas() 用**一条** xcb_copy_area 把脏矩形搬到窗口。窗口因此每帧
+     * 只被一条请求改写，合成器在两条请求之间采样时只可能看到「上一帧」或
+     * 「这一帧」，看不到画到一半的中间态（ClearRect 之后、背景覆盖之前的黑）。
+     * pixmap 存在 X 服务端（窗口像素本来就在那儿），客户端内存零增长、也没有
+     * 每帧的客户端拷贝；整套机制只在 X11 后端，上层与其它平台完全看不到。
+     */
   public:
     void BeforeProcMsg(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp);
     void AfterProcMsg(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT res);
 
     public:
         xcb_timestamp_t getSectionTs();
-        void flush() {
-            xcb_flush(connection);
-        }
+        void flush() const;
 
         void sync()
         {
@@ -418,6 +426,10 @@ public:
     HWND m_hWndLastMouseMove;
     HWND m_hWndActive;
     HWND m_hFocus;
+    /* 已经请求激活、但当时窗口还没真正映射（map 请求被 WM 接管）的窗口。
+     * 等 MapNotify 到了再补一次 XSetInputFocus，避免对未映射窗口设焦点得到
+     * BadMatch。0 表示没有待处理的激活。 */
+    HWND m_hWndPendingFocus = 0;
 
     xcb_window_t m_setting_owner=0;
     std::map<HCURSOR, xcb_cursor_t> m_sysCursor;

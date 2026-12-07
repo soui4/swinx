@@ -1,4 +1,4 @@
-#ifndef _SWINX_UTILS_H_
+﻿#ifndef _SWINX_UTILS_H_
 #define _SWINX_UTILS_H_
 
 /* swinx 平台助手契约
@@ -120,5 +120,11 @@ inline int swinx_pick_file_deliver(int nSyncOk, LPCSTR lpszUtf8Path,
     pfnDone(nResult, nResult == 1 ? lpszUtf8Path : NULL, pCtx);
     return 1;
 }
+
+/* POSIX SIGCHLD 排水线程的退出守卫：sysobjs.cpp 在 GLobalHandleTable 析构函数
+ * 开头调用，停掉线程并 join，避免它在 exit() 阶段继续访问正在销毁的句柄表和
+ * 同步对象。实现在 src/platform/posix/sysapi.cpp；没有安装 handler 时是空操作。
+ * 这是内部契约，不进公共 include/ 声明面。 */
+void swinx_stop_sigchld_drain_thread(void);
 
 #endif // _SWINX_UTILS_H_

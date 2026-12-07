@@ -15,6 +15,9 @@ struct DCState
         pen = (HPEN)RefGdiObj(_hpen);
         brush = (HBRUSH)RefGdiObj(_hbr);
         hfont = (HFONT)RefGdiObj(_hfont);
+#if defined(__APPLE__)
+        hClipRgn = NULL;
+#endif
     }
     ~DCState()
     {
@@ -24,6 +27,10 @@ struct DCState
             DeleteObject(brush);
         if (hfont)
             DeleteObject(hfont);
+#if defined(__APPLE__)
+        if (hClipRgn)
+            DeleteObject(hClipRgn);
+#endif
     }
     HPEN pen;
     HBRUSH brush;
@@ -32,6 +39,7 @@ struct DCState
     CGAffineTransform worldMtx;
     FLOAT miterLimit;
     POINT curPos;
+    HRGN hClipRgn;   // SaveDC 时的精确 clip 快照(NULL=当时无裁剪)
 #else
     cairo_matrix_t mtx;
 #endif
@@ -57,6 +65,7 @@ HDC__::HDC__(HWND _hwnd)
     , uGetFlags(0)
     , bkMode(OPAQUE)
     , nSave(0)
+    , nDeferCommit(0)
     , textAlign(TA_TOP | TA_LEFT)
     , rop2(R2_EXT_OVER)
     , polyFillMode(ALTERNATE)
@@ -77,6 +86,7 @@ HDC__::HDC__(HWND _hwnd)
     worldMtx = new CGAffineTransform(CGAffineTransformIdentity);
     recordedPath = nullptr;
     miterLimit = 10.0f;
+    hClipRgn = NULL;
 #else
     cairo = nullptr;
     cairo_matrix_init_identity(&mtx);
@@ -101,6 +111,11 @@ HDC__::~HDC__()
     if (cgCtx && cgCtxOwned)
         CGContextRelease(cgCtx);
     delete worldMtx;
+    if (hClipRgn)
+    {
+        DeleteObject(hClipRgn);
+        hClipRgn = NULL;
+    }
 #else
     if (currentPath)
         cairo_path_destroy(currentPath);
@@ -118,6 +133,13 @@ int HDC__::SaveState()
     state->ptOrigin = ptOrigin;
     state->worldMtx = *worldMtx;
     state->miterLimit = miterLimit;
+    // 精确 clip 快照：深拷贝当前记账 region(NULL 原样保留)。
+    state->hClipRgn = NULL;
+    if (hClipRgn)
+    {
+        state->hClipRgn = CreateRectRgn(0, 0, 0, 0);
+        CombineRgn(state->hClipRgn, hClipRgn, NULL, RGN_COPY);
+    }
     state->crText = crText;
     state->crBk = crBk;
     state->bkMode = bkMode;
@@ -171,6 +193,17 @@ static void _RestoreState(_SDC *dc, const std::shared_ptr<DCState> &state)
 #if defined(__APPLE__)
     *dc->worldMtx = state->worldMtx;
     dc->miterLimit = state->miterLimit;
+    // CG 恢复 save 时的真裁剪；记账同步回滚到同一份精确 region。
+    if (dc->hClipRgn)
+    {
+        DeleteObject(dc->hClipRgn);
+        dc->hClipRgn = NULL;
+    }
+    if (state->hClipRgn)
+    {
+        dc->hClipRgn = CreateRectRgn(0, 0, 0, 0);
+        CombineRgn(dc->hClipRgn, state->hClipRgn, NULL, RGN_COPY);
+    }
     if (dc->cgCtx)
         CGContextRestoreGState(dc->cgCtx);
 #else

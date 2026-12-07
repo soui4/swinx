@@ -1,4 +1,4 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <sys/stat.h>
 #include <mutex>
 #include <memory>
@@ -19,6 +19,7 @@
 #include "ctypes.h"
 #include "tostring.h"
 #include "sharedmem.h"
+#include "SwinxUtils.h"
 #include "swinx_version.h"
 #include "handle.h"
 #include "synhandle.h"
@@ -421,6 +422,11 @@ class GLobalHandleTable {
     }
     ~GLobalHandleTable()
     {
+        // 必须先停掉并 join SIGCHLD 排水线程：它在普通上下文里经 CreateEventA
+        // 访问本表及同步对象，若进程退出时仍在运行会撞上正在销毁的成员。
+        // atexit 兜底不保证跨 DSO 的全局 LIFO（实测 "mutex lock failed"），
+        // 这里在对象仍完整的第一行完成关停，重复调用是幂等的。
+        swinx_stop_sigchld_drain_thread();
 #if SWINX_LOCAL_HANDLE_TABLE
         delete[] m_table;
         m_table = nullptr;
@@ -1221,13 +1227,10 @@ class TimerQueue {
 
     ~TimerQueue()
     {
-        // Clean up all timers
-        for (auto &timer : m_timers)
-        {
-            timer.second->cancel();
-            CloseHandle(timer.second->hTimer);
-        }
-        m_timers.clear();
+        // Clean up all timers，并等待回调退出：调用方（如 wke）可能随后卸载自身镜像
+        std::vector<std::shared_ptr<void>> timers = RemoveAllTimers();
+        for (auto &info : timers)
+            WaitTimer(info);
     }
 
     BOOL CreateTimer(PHANDLE phNewTimer, WAITORTIMERCALLBACK Callback, PVOID Parameter, DWORD DueTime, DWORD Period, ULONG Flags)
@@ -1257,7 +1260,8 @@ class TimerQueue {
         // SetWaitableTimer only signals the handle; nothing waits on it here, so the
         // callback would never run. Real Win32 invokes it on a thread-pool thread once
         // the due time elapses, so dispatch it from a worker thread of our own.
-        std::thread([info]() { info->run(); }).detach();
+        // 线程不 detach：删除定时器时 join，确保回调不会在调用方卸载代码后仍被执行。
+        info->thread = std::thread([info]() { info->run(); });
 
         return TRUE;
     }
@@ -1277,18 +1281,39 @@ class TimerQueue {
         return SetWaitableTimer(it->second->hTimer, &liDueTime, Period, NULL, NULL, FALSE);
     }
 
-    BOOL DeleteTimer(HANDLE hTimer, HANDLE hCompletionEvent __attribute__((unused)))
+    // 摘除定时器并取消等待，返回其 TimerInfo（以不透明指针形式），
+    // 由调用方在释放队列锁之后调用 WaitTimer 等待回调退出。
+    std::shared_ptr<void> RemoveTimer(HANDLE hTimer)
     {
         UINT timerId = (UINT)(UINT_PTR)hTimer;
         auto it = m_timers.find(timerId);
         if (it == m_timers.end())
-            return FALSE;
+            return std::shared_ptr<void>();
 
-        it->second->cancel();
-        CloseHandle(it->second->hTimer);
+        std::shared_ptr<TimerInfo> info = it->second;
+        info->cancel();
+        CloseHandle(info->hTimer);
         m_timers.erase(it);
+        return info;
+    }
 
-        return TRUE;
+    std::vector<std::shared_ptr<void>> RemoveAllTimers()
+    {
+        std::vector<std::shared_ptr<void>> all;
+        for (auto &timer : m_timers)
+        {
+            timer.second->cancel();
+            CloseHandle(timer.second->hTimer);
+            all.push_back(timer.second);
+        }
+        m_timers.clear();
+        return all;
+    }
+
+    static void WaitTimer(const std::shared_ptr<void> &info)
+    {
+        if (info)
+            std::static_pointer_cast<TimerInfo>(info)->waitForExit();
     }
 
   private:
@@ -1303,6 +1328,7 @@ class TimerQueue {
         std::mutex mutex;
         std::condition_variable cv;
         bool cancelled = false;
+        std::thread thread; // 执行回调的线程，删除定时器时 join
 
         void cancel()
         {
@@ -1312,6 +1338,21 @@ class TimerQueue {
             }
             cv.notify_all();
             CancelWaitableTimer(hTimer);
+        }
+
+        void waitForExit()
+        {
+            if (!thread.joinable())
+                return;
+            // 回调里删除自身时不能 join 自己；也不能留下 joinable 的 std::thread，
+            // 否则 run() 末尾释放最后一个 shared_ptr 时会 std::terminate。
+            // detach 后 lambda 捕获的 shared_ptr 仍把 TimerInfo 保活到 run() 返回。
+            if (thread.get_id() == std::this_thread::get_id())
+            {
+                thread.detach();
+                return;
+            }
+            thread.join();
         }
 
         void run()
@@ -1345,13 +1386,21 @@ BOOL WINAPI DeleteTimerQueue(HANDLE hTimerQueue)
     if (!hTimerQueue || hTimerQueue == (HANDLE)1)
         return FALSE;
 
-    std::lock_guard<std::mutex> lock(s_timerQueueMutex);
-    auto it = s_timerQueues.find(hTimerQueue);
-    if (it == s_timerQueues.end())
-        return FALSE;
+    TimerQueue *queue = NULL;
+    {
+        std::lock_guard<std::mutex> lock(s_timerQueueMutex);
+        auto it = s_timerQueues.find(hTimerQueue);
+        if (it == s_timerQueues.end())
+            return FALSE;
+        queue = it->second;
+        s_timerQueues.erase(it);
+    }
 
-    delete it->second;
-    s_timerQueues.erase(it);
+    // DeleteTimerQueue 按 Win32 语义不等待回调完成。TimerInfo 由回调线程
+    // 捕获的 shared_ptr 保活，队列对象本身可以立即释放。
+    std::vector<std::shared_ptr<void>> timers = queue->RemoveAllTimers();
+    (void)timers;
+    delete queue;
 
     return TRUE;
 }
@@ -1361,13 +1410,23 @@ BOOL WINAPI DeleteTimerQueueEx(HANDLE hTimerQueue, HANDLE hCompletionEvent)
     if (!hTimerQueue || hTimerQueue == (HANDLE)1)
         return FALSE;
 
-    std::lock_guard<std::mutex> lock(s_timerQueueMutex);
-    auto it = s_timerQueues.find(hTimerQueue);
-    if (it == s_timerQueues.end())
-        return FALSE;
+    TimerQueue *queue = NULL;
+    {
+        std::lock_guard<std::mutex> lock(s_timerQueueMutex);
+        auto it = s_timerQueues.find(hTimerQueue);
+        if (it == s_timerQueues.end())
+            return FALSE;
+        queue = it->second;
+        s_timerQueues.erase(it);
+    }
 
-    delete it->second;
-    s_timerQueues.erase(it);
+    // 先摘除队列阻止新定时器注册，再在锁外等待所有回调退出。
+    // hCompletionEvent == INVALID_HANDLE_VALUE 时 Win32 要求同步等待；这里对 NULL
+    // 也等待，避免调用方卸载自身镜像后定时器线程仍在执行其代码（wke 退出即如此）。
+    std::vector<std::shared_ptr<void>> timers = queue->RemoveAllTimers();
+    for (auto &info : timers)
+        TimerQueue::WaitTimer(info);
+    delete queue;
 
     // If completion event is provided, signal it
     if (hCompletionEvent && hCompletionEvent != INVALID_HANDLE_VALUE)
@@ -1451,17 +1510,26 @@ BOOL WINAPI DeleteTimerQueueTimer(HANDLE hTimerQueue, HANDLE hTimer, HANDLE hCom
         return result;
     }
 
-    std::lock_guard<std::mutex> lock(s_timerQueueMutex);
-    auto it = s_timerQueues.find(hTimerQueue);
-    if (it == s_timerQueues.end())
+    std::shared_ptr<void> info;
+    {
+        std::lock_guard<std::mutex> lock(s_timerQueueMutex);
+        auto it = s_timerQueues.find(hTimerQueue);
+        if (it == s_timerQueues.end())
+            return FALSE;
+        info = it->second->RemoveTimer(hTimer);
+    }
+    if (!info)
         return FALSE;
 
-    BOOL result = it->second->DeleteTimer(hTimer, hCompletionEvent);
+    // 等待正在执行的回调退出后再返回：wke 等在删除定时器后立即卸载自身镜像，
+    // 若回调仍在执行其代码，会因为指令已被 unmap 而崩溃。
+    TimerQueue::WaitTimer(info);
+
     if (hCompletionEvent && hCompletionEvent != INVALID_HANDLE_VALUE)
     {
         SetEvent(hCompletionEvent);
     }
-    return result;
+    return TRUE;
 }
 
 struct FileMapObject

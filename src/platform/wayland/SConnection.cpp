@@ -15,6 +15,8 @@
  */
 #include "SConnection.h"
 #include "wndobj.h"
+#include "clsmgr.h"
+#include "cmnctl32/builtin_classname.h"
 #include "framebuffer.h"
 #include "wlframewnd.h"
 #include "tostring.h"
@@ -164,8 +166,6 @@ struct WndBasicInfo
 static SConnection *s_pWlConn = NULL;
 
 static void SwinxWlEventThunk(const SwinxWlEvent *ev);
-
-static UINT s_nextRegisteredMessage = WM_USER + 100000;
 
 //=============================================================================
 // SClipboard（Win32 句柄语义 + wl_data_device 跨进程通道）
@@ -1537,6 +1537,10 @@ SHORT SConnection::GetAsyncKeyState(int vk)
     return GetKeyState(vk);
 }
 
+// 定义见本文件 TranslateMessage 附近；MapVirtualKey 需要复用它把标点类 VK
+// 转成显示字符。
+static WORD vkToChar(UINT vk, bool bShift, bool bCapsLock);
+
 UINT SConnection::MapVirtualKey(UINT uCode, UINT uMapType) const
 {
     switch (uMapType)
@@ -1548,11 +1552,15 @@ UINT SConnection::MapVirtualKey(UINT uCode, UINT uMapType) const
     case MAPVK_VSC_TO_VK_EX:
         return uCode;
     case MAPVK_VK_TO_CHAR:
-        if (uCode >= 'A' && uCode <= 'Z')
-            return uCode;
-        if (uCode >= '0' && uCode <= '9')
-            return uCode;
-        return 0;
+    {
+        // 不含修饰键时的 Unshifted 字符。SOUI 的 SAccelerator::GetKeyName
+        // 依赖它显示标点类快捷键（'=' ';' 等），只处理字母/数字会让热键
+        // 控件文本为空、高度塌成边框。Win32 对字母返回大写。
+        WORD ch = vkToChar(uCode, false, false);
+        if (ch >= 'a' && ch <= 'z')
+            ch = (WORD)(ch - ('a' - 'A'));
+        return ch;
+    }
     default:
         return 0;
     }
@@ -4365,8 +4373,18 @@ static void SwinxWlEventThunk(const SwinxWlEvent *ev)
         free(ev->p);
         break;
     case SWINX_WL_EVT_TOPLEVEL_STATE:
-        // 尺寸已由 configure 事件更新；状态缓存留在 framebuffer 供 SW_RESTORE 用
+    {
+        /* 合成器确认了 maximize/restore/minimize 状态。自绘装饰窗（CSD）的
+         * 标题栏按钮要根据它切换 maximize/restore 图形，但 configure 的回告
+         * 本身不产生 WM_PAINT——交给 wlframe 模块去重画标题栏（图标状态直接
+         * 读 framebuffer 里已更新的 surface 缓存）。正常 toplevel 就是 frame
+         * 自己；万一事件来自内容窗，这里也折回到它的装饰窗。 */
+        WndObj w = WndMgr::fromHwnd(hWnd);
+        HWND hFrame = (w && w->plat.frame && IsWindow(w->plat.frame))
+                          ? w->plat.frame : hWnd;
+        SwinxWlFrameOnTopStateChanged(hFrame);
         break;
+    }
     case SWINX_WL_EVT_MODIFIERS:
         s_wlInputState = (s_wlInputState & 7) | ev->a;
         conn->SetKeyDown(VK_SHIFT,  (ev->a & SWINX_WL_STATE_SHIFT) != 0);
@@ -4448,7 +4466,17 @@ void SConnection::onWlPopupDone(HWND hWnd)
     if (!wndObj || wndObj->bDestroyed || !(wndObj->dwStyle & WS_VISIBLE))
         return;
     if (wndObj->dwExStyle & WS_EX_TOOLWINDOW)
+    {
         ShowWindow(hWnd, SW_HIDE);
+        /* 菜单的模态循环（CMenu::RunMenu）只在收到 WM_CANCELMODE 时退出；
+         * 只隐藏窗口会让进程卡在 TrackPopupMenu 里。tooltip 没有模态循环，
+         * 由默认窗口过程忽略这条消息。 */
+        char szClass[64] = { 0 };
+        if (wndObj->clsAtom &&
+            ClassMgr::instance()->get_atom_name(wndObj->clsAtom, szClass, (int)sizeof(szClass) - 1) &&
+            strcmp(szClass, WC_MENUA) == 0)
+            postMsg(hWnd, WM_CANCELMODE, 0, 0);
+    }
     else if (wndObj->plat.frameContent)
         postMsg(wndObj->plat.frameContent, WM_CLOSE, 0, 0); // 装饰窗不是应用窗口
     else

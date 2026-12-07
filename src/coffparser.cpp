@@ -207,7 +207,7 @@ void WindResResourceParser::ParseResourceDirectory(const uint8_t *dirBase, uint3
     }
 }
 
-BOOL WindResResourceParser::Parse()
+BOOL WindResResourceParser::Parse(BOOL bVerbose)
 {
     if (!is_coff_object_blob(m_baseAddr, m_totalSize))
     {
@@ -233,10 +233,13 @@ BOOL WindResResourceParser::Parse()
     std::vector<ResourceInfo> resources;
     ParseResourceDirectory(resourceBase, 0, std::vector<std::wstring>(), resources);
 
-    SLOG_STMI() << "parse done, found " << resources.size() << " resources";
+    if (bVerbose)
+    {
+        SLOG_STMI() << "parse done, found " << resources.size() << " resources";
 #ifdef _DEBUG
-    DumpResources();
+        DumpResources();
 #endif //_DEBUG
+    }
     m_isValid = true;
     return TRUE;
 }

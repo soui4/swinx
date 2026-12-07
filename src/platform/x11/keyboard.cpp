@@ -78,6 +78,11 @@ static KeyMap KeyTbl[] = {
     XK_Kanji, VK_KANJI,
 
     XK_plus, VK_OEM_PLUS, XK_comma, VK_OEM_COMMA, XK_minus, VK_OEM_MINUS, XK_period, VK_OEM_PERIOD, XK_apostrophe, VK_OEM_7,
+    // 标点键的未移位 keysym 也要映射到 VK_OEM_*，与 Windows 上按 ';' 得到
+    // VK_OEM_1 的约定一致；否则快捷键控件捕获到的是 ASCII 值（';'=59），
+    // 与配置里保存的 VK_OEM_1（186）不一致。
+    XK_semicolon, VK_OEM_1, XK_equal, VK_OEM_PLUS, XK_slash, VK_OEM_2, XK_grave, VK_OEM_3,
+    XK_bracketleft, VK_OEM_4, XK_backslash, VK_OEM_5, XK_bracketright, VK_OEM_6,
 //    XK_Muhenkan,                Qt::Key_Muhenkan,
 // XK_Henkan_Mode,           Qt::Key_Henkan_Mode,
 // XK_Henkan_Mode,             Qt::Key_Henkan,
@@ -205,7 +210,7 @@ xcb_connection_t *SKeyboard::xcb_connection()
 
 UINT SKeyboard::mapVirtualKey(UINT code, UINT type) const
 {
-    UINT ret;
+    UINT ret = 0;
     switch (type)
     {
     case MAPVK_VK_TO_VSC_EX:
@@ -222,8 +227,57 @@ UINT SKeyboard::mapVirtualKey(UINT code, UINT type) const
         break;
     }
     case MAPVK_VK_TO_CHAR:
-        // todo:
+    {
+        // 不含修饰键时应产生的字符。Win32 对不可打印键返回 0。
+        // SOUI 的 SAccelerator::GetKeyName 依赖它把标点类快捷键
+        // （VK_OEM_*）显示成字符；未实现时返回未初始化值，热键控件
+        // 会得到空文本、测量高度为 0。
+        if ((code >= '0' && code <= '9') || (code >= 'A' && code <= 'Z'))
+        {
+            ret = code;
+            break;
+        }
+        switch (code)
+        {
+        case VK_OEM_1:
+            ret = ';';
+            break;
+        case VK_OEM_2:
+            ret = '/';
+            break;
+        case VK_OEM_3:
+            ret = '`';
+            break;
+        case VK_OEM_4:
+            ret = '[';
+            break;
+        case VK_OEM_5:
+            ret = '\\';
+            break;
+        case VK_OEM_6:
+            ret = ']';
+            break;
+        case VK_OEM_7:
+            ret = '\'';
+            break;
+        case VK_OEM_PLUS:
+            ret = '=';
+            break;
+        case VK_OEM_COMMA:
+            ret = ',';
+            break;
+        case VK_OEM_MINUS:
+            ret = '-';
+            break;
+        case VK_OEM_PERIOD:
+            ret = '.';
+            break;
+        case VK_SPACE:
+            ret = ' ';
+            break;
+        }
         break;
+    }
     default:
         // FIXME_(keyboard)("unknown type %d\n", type);
         return 0;

@@ -110,14 +110,24 @@ NSImage *imageFromHICON(HICON hIcon) {
         _lpData = lpData;
         // 创建状态栏项
         _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-        _statusItem.image = imageFromHICON(lpData->hIcon);
+        _statusItem.button.image = imageFromHICON(lpData->hIcon);
 
-        // 设置点击事件
-        [_statusItem setAction:@selector(statusItemClicked:)];
-        [_statusItem sendActionOn:NSLeftMouseDownMask | NSRightMouseDownMask];
-        [_statusItem setTarget:self];
+        // 设置点击事件。NSStatusBarButton 默认只在左键抬起时触发 action，
+        // 必须把右键抬起也加进掩码，否则右键点击不会回调，宿主收不到托盘菜单
+        // 消息（Windows 下 Shell_NotifyIcon 右键发的是 WM_RBUTTONUP）。
+        NSStatusBarButton *button = _statusItem.button;
+        button.target = self;
+        button.action = @selector(statusItemClicked:);
+        [button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
     }
     return self;
+}
+
+- (void)dealloc {
+    // NSStatusBar 持有 statusItem，仅释放 IconProxy 不会把图标从菜单栏移除。
+    // 不调用 removeStatusItem 时 NIM_DELETE 看似成功，图标却仍然留在菜单栏，
+    // 再次 NIM_ADD 就会叠出重复的托盘图标。
+    [[NSStatusBar systemStatusBar] removeStatusItem:_statusItem];
 }
 
 - (void)statusItemClicked:(id)sender {
@@ -134,7 +144,11 @@ NSImage *imageFromHICON(HICON hIcon) {
         if (SConnection *conn = SConnMgr::instance()->getConnection())
             conn->SetCursorPosHint(pt);
 
-        PostMessage(_lpData->hWnd, _lpData->uCallbackMessage, _lpData->uID, event.type == NSEventTypeLeftMouseDown? WM_LBUTTONDOWN:WM_RBUTTONDOWN);
+        // 与 Win32/X11 后端保持一致：通知宿主的是抬起消息，应用据此弹右键菜单。
+        BOOL bRight = event.type == NSEventTypeRightMouseUp
+            || event.type == NSEventTypeRightMouseDown;
+        PostMessage(_lpData->hWnd, _lpData->uCallbackMessage, _lpData->uID,
+            bRight ? WM_RBUTTONUP : WM_LBUTTONUP);
     }
 }
 
@@ -188,7 +202,9 @@ BOOL STrayIconMgr::AddIcon(PNOTIFYICONDATAA lpData)
     {
         TrayIconData *icon = (TrayIconData *)malloc(sizeof(TrayIconData));
         memcpy(icon, lpData, sizeof(NOTIFYICONDATAA));
-        IconProxy *proxy = [[IconProxy alloc] init:lpData];
+        // 用管理器中保存的副本而不是调用方的 lpData：调用方可能传入临时
+        // NOTIFYICONDATA，指针在 AddIcon 返回后就失效，点击回调会读到悬空内存。
+        IconProxy *proxy = [[IconProxy alloc] init:icon];
         icon->hTrayProxy = (__bridge_retained void *)proxy;
         m_lstTrays.push_back(icon);
         return TRUE;

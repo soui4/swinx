@@ -5,6 +5,8 @@
 #include <vector>
 #include <memory>
 #include <list>
+#include <cstdlib>
+#include <cstring>
 #include "builtin_classname.h"
 #include "../tostring.h"
 #include "../log.h"
@@ -15,6 +17,18 @@
 #define DEFAULT_MIN_ITEM_WIDTH 100
 #define TIMERID_POPSUBMENU     100
 #define TIMESPAN_PUPUPSUBMENU  500
+/* 菜单循环会阻塞在 WaitMessage 上，用它定期唤醒并复查「菜单是否还持有焦点」。 */
+#define TIMERID_MENU_POLL      101
+#define TIMESPAN_MENU_POLL     15
+
+#if defined(__APPLE__)
+/* 由 cocoa 平台层（SNsWindow.mm）实现：菜单跟踪期间补发鼠标移动，并在
+ * 点击其它应用时结束菜单循环。 */
+extern "C" void swinxBeginMenuTracking(HWND hMenu);
+extern "C" void swinxEndMenuTracking(HWND hMenu);
+/* 每个菜单轮询定时器调用一次，按光标位置补发 WM_MOUSEMOVE 驱动 hover。 */
+extern "C" void swinxMenuPumpHover();
+#endif
 
 #define WIDTH_MENU_INIT 10000
 #define WIDTH_MENU_MAX  2000
@@ -128,8 +142,6 @@ class CMenu : public CNativeWnd {
 
     void InvalidateItem(int iItem);
 
-    BOOL GetItemRect(int iItem, RECT *prc) const;
-
     int Pos2Item(POINT pt) const;
 
     SMenuItem *GetMenuItem(int iItem);
@@ -137,6 +149,11 @@ class CMenu : public CNativeWnd {
     BOOL HoverItem(int iItem);
 
     BOOL SelectItem(int iItem);
+
+    /* 选择项变化时向菜单 owner 发送 WM_MENUSELECT，语义与 Win32 一致：
+     * 系统菜单会用它驱动帮助文本、状态栏提示和皮肤预览等界面。iItem 为 -1
+     * 时发送 0xFFFF/0xFFFF 表示当前没有选中项。 */
+    void NotifyMenuSelect(int iItem);
 
   public:
     CMenu(SMenuItem *pParent = nullptr);
@@ -196,6 +213,7 @@ class CMenu : public CNativeWnd {
 
     BOOL SetMenuInfo(LPCMENUINFO lpMenuInfo);
 
+    BOOL GetItemRect(int iItem, RECT *prc) const;
   public:
     static BOOL EndMenu(int nCmdId = 0);
 
@@ -492,6 +510,11 @@ CMenu *SMenuItem::GetSubMenu()
 //////////////////////////////////////////////////////////////////////////
 CMenu::CMenu(SMenuItem *pParent __attribute__((unused)))
     : m_bMenuInitialized(FALSE)
+    /* SOUI 的 SMenu 用 GetMenuInfo(MIM_MENUDATA) 判断一个弹出菜单上是否已经
+     * 挂了 SMenuAttr：这里不初始化时是堆上的随机值，它会被当成有效指针跳过
+     * 挂接，菜单销毁阶段再对随机值 Release 直接崩溃（换肤菜单的二级弹窗
+     * 就是由 CreatePopupMenu 现场创建的）。 */
+    , m_dwMenuData(0)
 {
 }
 
@@ -651,18 +674,29 @@ void CMenu::DrawItemLoop(HDC memdc, RECT clentRc)
         }
         else
         {
+            /* 菜单已结束（s_MenuData 被释放）之后窗口仍可能收到一次 drawRect：
+             * cocoa 的重绘是异步的，菜单关闭动画/图层提交晚于 EndMenu。此时没有
+             * 运行数据，直接跳过 owner-draw 通知，否则会解引用空指针崩溃。 */
             DRAWITEMSTRUCT DrawItemStruct{ ODT_MENU, ite.m_id, ite.m_id, 0, ite.GetDrawState(), m_hWnd, memdc, rc, (ULONG_PTR)ite.m_data };
-            ::SendMessage(s_MenuData->GetOwner(), WM_DRAWITEM, 0, (LPARAM)&DrawItemStruct);
+            if (s_MenuData && ::IsWindow(s_MenuData->GetOwner()))
+                ::SendMessage(s_MenuData->GetOwner(), WM_DRAWITEM, 0, (LPARAM)&DrawItemStruct);
         }
         if (ite.IsPopup())
         {
+            // 子菜单箭头按 DPI 缩放，并以实际菜单项高度垂直居中（大小与复选标记
+            // 同一基准 MENU_CHECK_BASE_SIZE）。此前用写死的 4x6 逻辑像素，
+            // 高分屏下菜单文字/行高已放大，箭头却保持原尺寸，显得很小且偏上。
+            const int arrowW = MulDiv(4, checkSize.cx, MENU_CHECK_BASE_SIZE);
+            const int arrowH = MulDiv(6, checkSize.cy, MENU_CHECK_BASE_SIZE);
+            const int arrowRight = MulDiv(10, checkSize.cx, MENU_CHECK_BASE_SIZE);
+            const int itemH = rc.bottom - rc.top;
             POINT pt[3] = {};
-            pt[0].x = rc.right - 10;
-            pt[0].y = drawY + DEFAULT_ITEM_HEIGHT / 2 - 3;
-            pt[1].x = pt[0].x + 4;
-            pt[1].y = pt[0].y + 3;
+            pt[0].x = rc.right - arrowRight;
+            pt[0].y = rc.top + (itemH - arrowH) / 2;
+            pt[1].x = pt[0].x + arrowW;
+            pt[1].y = rc.top + itemH / 2;
             pt[2].x = pt[0].x;
-            pt[2].y = pt[1].y + 3;
+            pt[2].y = pt[0].y + arrowH;
             Polygon(memdc, pt, 3);
         }
 
@@ -974,7 +1008,23 @@ UINT CMenu::TrackPopupMenu(UINT flag, int x, int y, HWND hOwner, LPTPMPARAMS prc
 
     HWND hForeground = ::GetForegroundWindow();
     ShowMenu(flag, x, y);
+#if defined(__APPLE__)
+    /* macOS：AppKit 不向非激活应用投递 mouseMoved（状态栏/菜单是不抢焦点
+     * 的 NSNonactivatingPanel），只靠消息循环菜单项不会 hover；用户点到
+     * 其它应用时本进程也收不到消息。跟踪期间由平台层补发鼠标移动并在
+     * 点击外部时投递 WM_CANCELMODE。 */
+    swinxBeginMenuTracking(m_hWnd);
+#endif
+    /* 菜单持有焦点，交互由窗口消息正常驱动；定时器只负责在 WaitMessage
+     * 阻塞期间周期性复查「菜单是否还是激活窗口」。不调用 SetCapture：
+     * 捕获会把鼠标移动全送到根菜单窗口，二级菜单就收不到 WM_MOUSEMOVE，
+     * 菜单项也就没有高亮。 */
+    ::SetTimer(m_hWnd, TIMERID_MENU_POLL, TIMESPAN_MENU_POLL, NULL);
     RunMenu(hForeground);
+    ::KillTimer(m_hWnd, TIMERID_MENU_POLL);
+#if defined(__APPLE__)
+    swinxEndMenuTracking(m_hWnd);
+#endif
     HideMenu(FALSE);
     OnMenuEnd();
 
@@ -994,6 +1044,12 @@ UINT CMenu::TrackPopupMenu(UINT flag, int x, int y, HWND hOwner, LPTPMPARAMS prc
     }
 }
 
+/* 菜单窗保持创建时的样式（WS_EX_TOOLWINDOW）：override-redirect 才和输入法
+ * 状态栏、候选窗同层，不会被它们压住。键盘焦点由平台层在窗口显示时交给根
+ * 菜单（它按 IsMenu() 识别菜单窗），菜单因此能靠「失去焦点」感知用户点到了
+ * 别的窗口——那类点击在 XWayland 的指针抓取下完全看不到（原生 Wayland 窗口
+ * 的按键不会变成 X 事件）。子菜单在根菜单之后显示，平台层不会为它重复借焦点。
+ */
 void CMenu::ShowMenu(UINT uFlag, int x, int y)
 {
     SendInitPopupMenu2Owner(0);
@@ -1097,10 +1153,36 @@ void CMenu::ShowMenu(UINT uFlag, int x, int y)
     }
     else
     {
+        // Partially outside the monitor: a sub menu that does not fit on the
+        // right flips to the left of its owner instead of being cut off (the
+        // status bar menu is opened at the bottom-right corner, where this is
+        // the common case), then the whole popup is clamped to the monitor.
         if (m_pParent)
-            x = x + subMenuOffset;
+        {
+            if (rcMenu.right > rcMointor.right)
+            {
+                RECT rcParent;
+                GetWindowRect(m_pParent->m_hWnd, &rcParent);
+                x = x - szMenu.cx - (rcParent.right - rcParent.left) - subMenuOffset;
+            }
+            else
+            {
+                x = x + subMenuOffset;
+            }
+        }
         rcMenu.right = rcMenu.right - rcMenu.left + x;
         rcMenu.left = x;
+
+        int xOffset = 0, yOffset = 0;
+        if (rcMenu.left < rcMointor.left)
+            xOffset = rcMointor.left - rcMenu.left;
+        else if (rcMenu.right > rcMointor.right)
+            xOffset = rcMointor.right - rcMenu.right;
+        if (rcMenu.top < rcMointor.top)
+            yOffset = rcMointor.top - rcMenu.top;
+        else if (rcMenu.bottom > rcMointor.bottom)
+            yOffset = rcMointor.bottom - rcMenu.bottom;
+        ::OffsetRect(&rcMenu, xOffset, yOffset);
     }
 
     SetWindowPos(m_hWnd, HWND_TOPMOST, rcMenu.left, rcMenu.top, szMenu.cx, szMenu.cy, SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -1165,6 +1247,19 @@ void CMenu::RunMenu(HWND hRoot)
 {
     BOOL bMsgQuit(FALSE);
     HWND hCurMenu(0);
+    /* 根菜单是能拿键盘焦点的 override-redirect 窗口：弹出时由平台层直接
+     * XSetInputFocus 把焦点交给它，关闭时归还（平台层用 IsMenu() 识别菜单
+     * 窗，只给本次会话里第一个显示的菜单窗借焦点）。焦点在菜单手上时，用户
+     * 点到别的窗口——包括原生 Wayland 窗口——焦点都会被转走，菜单随即失去
+     * 前台状态。这是「点到菜单外」的原生信号，等价于 Windows 下菜单所在的
+     * 模态循环，不需要抓取指针，也不需要猜光标位置。子菜单不重复借焦点：
+     * 在主菜单与子菜单之间移动不会打断根菜单的焦点，因此不会误关菜单。 */
+    HWND hMenuRoot = hRoot;
+    if (!s_MenuData->m_lstMenu.empty())
+        hMenuRoot = s_MenuData->m_lstMenu.front()->m_hWnd;
+    /* 取焦点是异步的（要等服务器发 FocusIn），在菜单真的成为前台窗口之前
+     * 不能拿前台窗口做判据，否则菜单刚弹出就因为「前台还不是菜单」关掉自己。 */
+    BOOL bMenuActive = FALSE;
 
     if (s_MenuData->GetOwner())
         ::SendMessageA(s_MenuData->GetOwner(), WM_ENTERMENULOOP, 0, 0);
@@ -1176,10 +1271,22 @@ void CMenu::RunMenu(HWND hRoot)
             break;
         }
 
-        if (GetForegroundWindow() != hRoot)
+#if !defined(__APPLE__)
+        /* cocoa 的 GetForegroundWindow 只返回本进程最上层窗口，菜单一显示
+         * 它就变成菜单窗口，用它判断会立刻退出菜单；非激活状态下的外部
+         * 点击改由平台事件监视处理。 */
+        HWND hForeground = ::GetForegroundWindow();
+        if (hForeground == hMenuRoot)
         {
+            bMenuActive = TRUE;
+        }
+        else if (bMenuActive)
+        {
+            /* 焦点已经转到别的窗口：用户点到了菜单外面。 */
+            s_MenuData->ExitMenu(0);
             break;
         }
+#endif
         MSG msg = {};
 
         for (;;)
@@ -1196,6 +1303,8 @@ void CMenu::RunMenu(HWND hRoot)
             }
         }
 
+        /* 菜单持有焦点时，键盘消息会直接投递到菜单窗口；这里只做整体
+         * 拦截。ALT 单独按下按 Windows 的约定直接退出菜单。 */
         if (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP || msg.message == WM_SYSKEYDOWN || msg.message == WM_SYSKEYUP)
         { // 拦截alt键
             if (msg.wParam == VK_MENU)
@@ -1209,9 +1318,22 @@ void CMenu::RunMenu(HWND hRoot)
             s_MenuData->ExitMenu(0);
             break;
         }
+        else if (msg.message == WM_TIMER && msg.wParam == TIMERID_MENU_POLL)
+        {
+            /* 仅用于唤醒被 WaitMessage 阻塞的循环，好复查激活状态；
+             * 菜单内的交互全部由窗口消息正常驱动。 */
+            ::PeekMessage(&msg, 0, msg.message, msg.message, TRUE);
+#if defined(__APPLE__)
+            /* 非激活应用收不到 mouseMoved，菜单项 hover / 子菜单弹出
+             * 依赖平台层按光标位置补发鼠标移动。 */
+            swinxMenuPumpHover();
+#endif
+            continue;
+        }
         else if (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN || msg.message == WM_NCLBUTTONDOWN || msg.message == WM_NCRBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK)
         {
-            // click on other window
+            /* 点到本进程的其它窗口（状态栏、候选窗、预览窗）也算菜单外。
+             * 这些窗口都是 override-redirect，不会触发上面的焦点变化。 */
             if (!s_MenuData->IsMenuWnd(msg.hwnd))
             {
                 s_MenuData->ExitMenu(0);
@@ -1373,7 +1495,28 @@ BOOL CMenu::SelectItem(int iItem)
             SetTimer(m_hWnd, TIMERID_POPSUBMENU, TIMESPAN_PUPUPSUBMENU, nullptr);
         }
     }
+    NotifyMenuSelect(m_iSelItem);
     return TRUE;
+}
+
+void CMenu::NotifyMenuSelect(int iItem)
+{
+    if (!s_MenuData || !::IsWindow(s_MenuData->GetOwner()))
+        return;
+    WPARAM wParam;
+    LPARAM lParam;
+    if (iItem < 0 || iItem >= (int)m_lsMenuItem.size())
+    {
+        wParam = MAKEWPARAM(0xFFFF, 0xFFFF);
+        lParam = 0;
+    }
+    else
+    {
+        SMenuItem &item = m_lsMenuItem[iItem];
+        wParam = MAKEWPARAM(item.m_id, item.m_uMenuFlag & ~MF_BYPOSITION);
+        lParam = (LPARAM)m_hWnd;
+    }
+    ::SendMessage(s_MenuData->GetOwner(), WM_MENUSELECT, wParam, lParam);
 }
 
 void CMenu::OnKeyDown(UINT nChar, UINT nRepCnt __attribute__((unused)), UINT nFlags __attribute__((unused)))
@@ -1405,6 +1548,12 @@ void CMenu::OnKeyDown(UINT nChar, UINT nRepCnt __attribute__((unused)), UINT nFl
         }
         break;
     case VK_ESCAPE:
+#if defined(__linux__) && !defined(__OHOS__) && !defined(__ANDROID__) && !SFR_PLATFORM
+        /* 桌面 Linux 上菜单没有菜单栏语义，Esc 一次关掉整条菜单链更符合用户
+         * 预期（逐级返回交给 LEFT）。其它平台保持 Windows 的逐级返回行为。 */
+        s_MenuData->ExitMenu(0);
+        break;
+#endif
     case VK_LEFT:
         if (m_pParent)
         {
@@ -1754,6 +1903,30 @@ int WINAPI GetMenuItemCount(HMENU hMenu)
     return -1;
 }
 
+// Win32 语义：uItem 是菜单项位置（不是命令 ID），返回屏幕坐标。hWnd 参数在
+// 系统实现里只用于 NULL 时的坐标基准，swinx 的菜单项矩形始终按菜单窗口换算
+// 到屏幕，因此忽略 hWnd。皮肤菜单预览（WM_MENUSELECT）依赖这个 API 定位。
+BOOL WINAPI GetMenuItemRect(HWND hWnd, HMENU hMenu, UINT uItem, LPRECT lprcItem)
+{
+    (void)hWnd;
+    if (!lprcItem || !IsMenu(hMenu))
+        return FALSE;
+    CMenu *pMenu = (CMenu *)GetWindowLongPtr(hMenu, GWL_OPAQUE);
+    if (!pMenu)
+        return FALSE;
+    RECT rcItem;
+    if (!pMenu->GetItemRect((int)uItem, &rcItem))
+        return FALSE;
+    RECT rcWnd;
+    if (!GetWindowRect(pMenu->m_hWnd, &rcWnd))
+        return FALSE;
+    lprcItem->left = rcWnd.left + rcItem.left;
+    lprcItem->top = rcWnd.top + rcItem.top;
+    lprcItem->right = rcWnd.left + rcItem.right;
+    lprcItem->bottom = rcWnd.top + rcItem.bottom;
+    return TRUE;
+}
+
 BOOL WINAPI ModifyMenuA(HMENU hMenu, UINT uPosition, UINT uFlags, UINT_PTR uIDNewItem, LPCSTR lpNewItem)
 {
     if (!IsMenu(hMenu))
@@ -1809,12 +1982,12 @@ BOOL WINAPI SetMenuItemBitmaps(HMENU hMenu __attribute__((unused)), UINT uPositi
     return FALSE;
 }
 
-BOOL WINAPI TrackPopupMenu(HMENU hMenu, UINT uFlags, int x, int y, int nReserved __attribute__((unused)), HWND hWnd, const RECT *prcRect __attribute__((unused)))
+UINT WINAPI TrackPopupMenu(HMENU hMenu, UINT uFlags, int x, int y, int nReserved __attribute__((unused)), HWND hWnd, const RECT *prcRect __attribute__((unused)))
 {
     return TrackPopupMenuEx(hMenu, uFlags, x, y, hWnd, nullptr);
 }
 
-BOOL WINAPI TrackPopupMenuEx(HMENU hMenu, UINT uFlags, int x, int y, HWND hWnd, LPTPMPARAMS lpTpmParams)
+UINT WINAPI TrackPopupMenuEx(HMENU hMenu, UINT uFlags, int x, int y, HWND hWnd, LPTPMPARAMS lpTpmParams)
 {
     if (!IsMenu(hMenu))
         return FALSE;
@@ -2062,4 +2235,9 @@ BOOL WINAPI EndMenu()
 {
     CMenu::EndMenu();
     return TRUE;
+}
+
+BOOL WINAPI IsMenuTracking()
+{
+    return s_MenuData != nullptr && !s_MenuData->IsMenuExited();
 }

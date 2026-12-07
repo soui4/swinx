@@ -731,12 +731,38 @@ typedef LPNONCLIENTMETRICSA LPNONCLIENTMETRICS;
 
     BOOL WINAPI AlphaBlend(HDC hdcDest, int xoriginDest, int yoriginDest, int wDest, int hDest, HDC hdcSrc, int xoriginSrc, int yoriginSrc, int wSrc, int hSrc, BLENDFUNCTION ftn);
 
+#ifndef ULW_COLORKEY
+#define ULW_COLORKEY 0x00000001
+#endif
 #ifndef ULW_ALPHA
 #define ULW_ALPHA 0x00000002
 #endif
-    // layered windows have no meaning on a virtual-window platform; the
-    // freertos implementation always returns FALSE
+#ifndef ULW_OPAQUE
+#define ULW_OPAQUE 0x00000004
+#endif
+
+    /* Win32 的 UPDATELAYEREDWINDOWINFO 定义在 winuser.h；swinx 把分层窗口
+     * 合成放在 GDI 层（逐像素 alpha 要和位图打交道），类型与两个入口一起
+     * 放在 gdi.h，字段布局必须与 SDK 完全一致。 */
+    typedef struct tagUPDATELAYEREDWINDOWINFO
+    {
+        DWORD cbSize;
+        HDC hdcDst;
+        POINT *pptDst;
+        SIZE *psize;
+        HDC hdcSrc;
+        POINT *pptSrc;
+        COLORREF crKey;
+        BLENDFUNCTION *pblend;
+        DWORD dwFlags;
+        RECT *prcDirty;
+    } UPDATELAYEREDWINDOWINFO, *PUPDATELAYEREDWINDOWINFO, *LPUPDATELAYEREDWINDOWINFO;
+
+    /* 分层窗口合成：把 hdcSrc 的位图按 pblend 的逐像素/常量 alpha 写进窗口
+     * 画布。只实现 ULW_ALPHA，ULW_COLORKEY 显式拒绝（没有颜色键抠图能力）。
+     * freertos 端口没有分层窗口概念，两者都恒返回 FALSE。 */
     BOOL WINAPI UpdateLayeredWindow(HWND hWnd, HDC hdcDst, POINT *pptDst, SIZE *psize, HDC hdcSrc, POINT *pptSrc, COLORREF crKey, BLENDFUNCTION *pblend, DWORD dwFlags);
+    BOOL WINAPI UpdateLayeredWindowIndirect(HWND hWnd, const UPDATELAYEREDWINDOWINFO *pULWInfo);
 
 #define EXPEND_MODE_NONE    0
 #define EXPEND_MODE_STRETCH 1

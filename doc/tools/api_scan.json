@@ -1,7 +1,7 @@
 {
  "_meta": {
-  "decl_total": 1150,
-  "defined_total": 1148,
+  "decl_total": 1155,
+  "defined_total": 1153,
   "no_def": [
    "CreateTextServices",
    "FlatSB_GetScrollPropPtr"
@@ -3885,20 +3885,42 @@
     "gdi.h"
    ],
    "files": [
-    "gdi/canvas2d/gdi.cpp",
+    "layeredwindow.cpp",
     "platform/freertos/sysapi.cpp"
    ],
    "agg": "impl",
    "site_classes": [
     [
-     "gdi/canvas2d/gdi.cpp",
-     "stub",
-     "仅返回常量/无操作"
+     "layeredwindow.cpp",
+     "impl",
+     ""
     ],
     [
      "platform/freertos/sysapi.cpp",
      "impl",
      ""
+    ]
+   ]
+  },
+  "UpdateLayeredWindowIndirect": {
+   "headers": [
+    "gdi.h"
+   ],
+   "files": [
+    "layeredwindow.cpp",
+    "platform/freertos/sysapi.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "layeredwindow.cpp",
+     "impl",
+     ""
+    ],
+    [
+     "platform/freertos/sysapi.cpp",
+     "stub",
+     "仅返回常量/无操作"
     ]
    ]
   },
@@ -5639,16 +5661,10 @@
     "gdi.h"
    ],
    "files": [
-    "gdi/canvas2d/gdi.cpp",
     "uitools.cpp"
    ],
    "agg": "impl",
    "site_classes": [
-    [
-     "gdi/canvas2d/gdi.cpp",
-     "stub",
-     "仅返回常量/无操作"
-    ],
     [
      "uitools.cpp",
      "impl",
@@ -5829,16 +5845,10 @@
     "gdi.h"
    ],
    "files": [
-    "gdi/canvas2d/gdi.cpp",
     "uitools.cpp"
    ],
    "agg": "impl",
    "site_classes": [
-    [
-     "gdi/canvas2d/gdi.cpp",
-     "impl",
-     ""
-    ],
     [
      "uitools.cpp",
      "impl",
@@ -8698,6 +8708,22 @@
     ]
    ]
   },
+  "GetMenuItemRect": {
+   "headers": [
+    "menu.h"
+   ],
+   "files": [
+    "cmnctl32/menu.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "cmnctl32/menu.cpp",
+     "impl",
+     ""
+    ]
+   ]
+  },
   "InsertMenuA": {
    "headers": [
     "menu.h"
@@ -9019,6 +9045,22 @@
    ]
   },
   "EndMenu": {
+   "headers": [
+    "menu.h"
+   ],
+   "files": [
+    "cmnctl32/menu.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "cmnctl32/menu.cpp",
+     "impl",
+     ""
+    ]
+   ]
+  },
+  "IsMenuTracking": {
    "headers": [
     "menu.h"
    ],
@@ -16727,6 +16769,38 @@
     ]
    ]
   },
+  "VkKeyScanA": {
+   "headers": [
+    "sysapi.h"
+   ],
+   "files": [
+    "platform/common/msgpump.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "platform/common/msgpump.cpp",
+     "impl",
+     ""
+    ]
+   ]
+  },
+  "VkKeyScanW": {
+   "headers": [
+    "sysapi.h"
+   ],
+   "files": [
+    "platform/common/msgpump.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "platform/common/msgpump.cpp",
+     "impl",
+     "简单getter/setter/拷贝"
+    ]
+   ]
+  },
   "CompareFileTime": {
    "headers": [
     "sysapi.h"
@@ -16761,7 +16835,7 @@
     [
      "platform/posix/sysapi.cpp",
      "impl",
-     "简单getter/setter/拷贝"
+     ""
     ]
    ]
   },

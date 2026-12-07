@@ -206,3 +206,62 @@ UINT MapVirtualKeyEx(UINT uCode, UINT uMapType, HKL dwhkl __attribute__((unused)
     // todo:hjx
     return MapVirtualKey(uCode, uMapType);
 }
+
+/* VkKeyScanW -- 字符 -> 虚拟键 + 修饰键状态。
+ *
+ * swinx 没有逐键盘布局的字符表，这里按 US 布局给出固定映射（sinstar3 输入法
+ * 用它读取热键默认值：; ' - = 等，均为 US 布局可直接表达的字符）。返回值与
+ * Win32 一致：低字节是 VK，高字节 bit0=Shift、bit1=Ctrl、bit2=Alt，无对应键
+ * 返回 -1。需要真实布局映射时应改为向 SConnection 增加契约，而不是扩大本表。 */
+SHORT VkKeyScanW(WCHAR ch)
+{
+    static const struct
+    {
+        WCHAR plain;
+        WCHAR shift;
+        UINT vk;
+    } table[] = {
+        {L';', L':', VK_OEM_1},
+        {L'=', L'+', VK_OEM_PLUS},
+        {L',', L'<', VK_OEM_COMMA},
+        {L'-', L'_', VK_OEM_MINUS},
+        {L'.', L'>', VK_OEM_PERIOD},
+        {L'/', L'?', VK_OEM_2},
+        {L'`', L'~', VK_OEM_3},
+        {L'[', L'{', VK_OEM_4},
+        {L'\\', L'|', VK_OEM_5},
+        {L']', L'}', VK_OEM_6},
+        {L'\'', L'"', VK_OEM_7},
+        {L'0', L')', VK_0},
+        {L'1', L'!', VK_1},
+        {L'2', L'@', VK_2},
+        {L'3', L'#', VK_3},
+        {L'4', L'$', VK_4},
+        {L'5', L'%', VK_5},
+        {L'6', L'^', VK_6},
+        {L'7', L'&', VK_7},
+        {L'8', L'*', VK_8},
+        {L'9', L'(', VK_9},
+    };
+
+    if (ch >= L'a' && ch <= L'z')
+        return (SHORT)(VK_A + (ch - L'a'));
+    if (ch >= L'A' && ch <= L'Z')
+        return (SHORT)((VK_A + (ch - L'A')) | 0x0100);
+    if (ch == L' ')
+        return (SHORT)VK_SPACE;
+
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); ++i)
+    {
+        if (ch == table[i].plain)
+            return (SHORT)table[i].vk;
+        if (ch == table[i].shift)
+            return (SHORT)(table[i].vk | 0x0100);
+    }
+    return (SHORT)-1;
+}
+
+SHORT VkKeyScanA(CHAR ch)
+{
+    return VkKeyScanW((WCHAR)(unsigned char)ch);
+}

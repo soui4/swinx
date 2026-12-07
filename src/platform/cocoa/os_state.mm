@@ -3,7 +3,21 @@
 #include <windows.h>
 #undef interface
 #include <log.h>
+#include <cstdlib>
+#include <cstring>
 #define kLogTag "os_state"
+
+// 后台型进程（例如输入法宿主）不需要 Dock 图标，也不能在启动时抢走前台
+// 应用的键盘焦点。设置 SWINX_ACTIVATION_POLICY=accessory 即可保持后台运行。
+static bool swinxIsBackgroundApp() {
+  const char *policy = getenv("SWINX_ACTIVATION_POLICY");
+  if (policy && strcmp(policy, "accessory") == 0)
+    return true;
+  // LSUIElement 的 app 也不能在前台激活（输入法宿主/菜单栏工具）。
+  NSNumber *lsui = [[[NSBundle mainBundle] infoDictionary]
+      objectForKey:@"LSUIElement"];
+  return lsui && [lsui boolValue];
+}
 
 @interface SwinXApplication : NSApplication {
 @public
@@ -34,7 +48,10 @@
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     // 应用程序启动完成后的处理
     NSLog(@"Application finished launching");
-    [NSApp activateIgnoringOtherApps:YES];
+    if (!swinxIsBackgroundApp())
+        [NSApp activateIgnoringOtherApps:YES];
+    else
+        [NSApp deactivate];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
@@ -130,8 +147,12 @@ class OsState {
 OsState::OsState() : m_nsApp(nullptr), m_appDelegate(nullptr) {
   @autoreleasepool {
     SwinXApplication *nsApp = [SwinXApplication sharedApplication];
-    [nsApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    [nsApp activateIgnoringOtherApps:YES];
+    if (swinxIsBackgroundApp()) {
+        [nsApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    } else {
+        [nsApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [nsApp activateIgnoringOtherApps:YES];
+    }
     AppDelegate *appDelegate = [[AppDelegate alloc] init];
     [nsApp setDelegate:appDelegate];
     [nsApp finishLaunching];

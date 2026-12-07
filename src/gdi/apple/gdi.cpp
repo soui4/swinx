@@ -4,6 +4,8 @@
 #include <math.h>
 #include <png.h>
 #include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <vector>
 #include "handle.h"
 #include "cursormgr.h"
@@ -1218,6 +1220,23 @@ static CTLineRef CreateCTLineWithDCOffsets(HDC hdc, LPCSTR str, int c, CGFloat *
     return line;
 }
 
+static void AppleClipToRect(CGContextRef ctx, const RECT &rc)
+{
+    CGContextClipToRect(ctx, CGRectMake(rc.left, rc.top,
+                                        rc.right - rc.left,
+                                        rc.bottom - rc.top));
+}
+
+/* Apple 后端 clip 语义（与 cairo / skia 后端同口径）：
+ * CGContextClipToRects 对多矩形是【精确裁剪】——像素级验证：环形 clip 的
+ * bbox 覆盖中心，但中心空洞不会被画上。CGContextGetClipBoundingBox 只回报
+ * 包围盒，因此不能拿它当"CG 真裁剪 = bbox"的证据（这正是此前误判之处）。
+ *
+ * 真正的 BUG 来自两侧口径分叉：CG 按精确 region 裁剪，GetClipRgn 却报 bbox，
+ * SOUI 用 bbox 判断 item 可见 → 空洞里的行被画 → CG 精确裁剪把文字切掉。
+ * 修复：CG 裁剪与 GetClipRgn 共用【同一份精确记账 hClipRgn】，所有 clip 操作
+ * 都走"读当前 → 布尔算完整结果 → 一次性 ApplyRegion(精确) → 记账=结果"，
+ * 不留任何 CG 与记账分头更新的分支（ApplyRegionIntersect 已移除）。 */
 static void ApplyRegion(CGContextRef ctx, HRGN hRgn)
 {
     CGContextResetClip(ctx);
@@ -1226,23 +1245,65 @@ static void ApplyRegion(CGContextRef ctx, HRGN hRgn)
     DWORD dwCount = GetRegionData(hRgn, 0, nullptr);
     if (dwCount == 0)
     {
-        // NULL/empty region: clip everything out (avoids malloc(0) and
-        // reading a garbage rdh.nCount below).
+        // NULL/empty region: clip everything out.
         CGContextClipToRect(ctx, CGRectMake(0, 0, 0, 0));
         return;
     }
     RGNDATA *pData = (RGNDATA *)malloc(dwCount);
     GetRegionData(hRgn, dwCount, pData);
+    /* 决定性 bug：在 macOS/iOS 上 CGContextClipToRects(ctx, rects, 0) 不是
+     * "空裁剪"，而是"无裁剪(全集)"(Swift 像素测试证实：中心像素被画上红色)。
+     * 空 region(nCount==0) 必须显式用零面积矩形把一切都裁掉，否则 CG 真裁剪
+     * 变全集、记账却是空 region —— 两侧分叉，SOUI 按记账把行判不可见/可见
+     * 后被 CG 切掉，表现为整行文字消失。RGN_DIFF(滚动条 hover 的边框减去
+     * 覆盖矩形)正好会产生空 region，是本次 BUG 的直接触发点。 */
+    if (pData->rdh.nCount == 0)
+    {
+        CGContextClipToRect(ctx, CGRectMake(0, 0, 0, 0));
+        free(pData);
+        return;
+    }
     RECT *pRc = (RECT *)pData->Buffer;
     CGRect *rects = (CGRect *)malloc(sizeof(CGRect) * pData->rdh.nCount);
-    for (int i = 0; i < pData->rdh.nCount; i++)
+    for (UINT i = 0; i < pData->rdh.nCount; i++)
     {
-        rects[i] = CGRectMake(pRc->left, pRc->top, pRc->right - pRc->left, pRc->bottom - pRc->top);
+        rects[i] = CGRectMake(pRc->left, pRc->top,
+                              pRc->right - pRc->left, pRc->bottom - pRc->top);
         pRc++;
     }
     CGContextClipToRects(ctx, rects, pData->rdh.nCount);
     free(rects);
     free(pData);
+}
+
+/* ---- 精确 clip 记账（与 cairo 后端同口径）--------------------------------
+ * CGContextGetClipBoundingBox 只给包围盒，非矩形脏区（滚动条 hover 的局部
+ * 失效）时 bbox 覆盖空洞：SOsrPanel::Draw 先 OffsetViewportOrg 到 item 再
+ * GetClipRegion，用 item 相对坐标 RectInRegion 会把空洞里的行误判为可见，
+ * 而 CG 真裁剪仍把行内容切掉 —— 整行文字消失(仅 macOS，Windows/Linux 正常)。
+ * 因此自己记一份精确 region，存**当前逻辑坐标**：
+ *   - 设 clip 时原样保存传入的逻辑 region；
+ *   - 视口平移时按 (-dx,-dy) 平移，与 CG bbox 的自动跟随保持一致；
+ *   - GetClipRgn 从记账直接导出(逻辑坐标)，GetClipBox 仍用 CG bbox。
+ */
+static HRGN appleClipCopy(HRGN src)
+{
+    HRGN dst = CreateRectRgn(0, 0, 0, 0);
+    if (src)
+        CombineRgn(dst, src, NULL, RGN_COPY);
+    return dst;
+}
+
+/* 记账 region 在当前逻辑坐标下平移 (dx,dy)。 */
+static void appleClipOffset(HDC hdc, int dx, int dy)
+{
+    if (!hdc->hClipRgn || (dx == 0 && dy == 0))
+        return;
+    HRGN moved = CreateRectRgn(0, 0, 0, 0);
+    CombineRgn(moved, hdc->hClipRgn, NULL, RGN_COPY);
+    OffsetRgn(moved, dx, dy);
+    DeleteObject(hdc->hClipRgn);
+    hdc->hClipRgn = moved;
 }
 
 static inline CGAffineTransform calc_total(HDC hdc);
@@ -1903,6 +1964,14 @@ HGDIOBJ SelectObject(HDC hdc, HGDIOBJ h)
             CGContextRelease(hdc->cgCtx);
             hdc->cgCtx = nullptr;
             hdc->cgCtxOwned = FALSE;
+            // 新 CGContext 一定没有旧 context 的 clip；精确记账必须同步清空，
+            // 否则 GetClipRgn 会报出上一张位图遗留的 region，SOUI 据此把当前
+            // 整页 item 判为不可见 -> 列表整块空白。
+            if (hdc->hClipRgn)
+            {
+                DeleteObject(hdc->hClipRgn);
+                hdc->hClipRgn = NULL;
+            }
             // CGBitmapContext 可能已绘制到旧 bmp 的 data，标记 dirty 使 CGImageRef 失效
             if (ret)
             {
@@ -1990,18 +2059,15 @@ int GetClipRgn(HDC hdc, HRGN hrgn)
 {
     if (!hdc->cgCtx)
         return 0;
-    CGRect bb = CGContextGetClipBoundingBox(hdc->cgCtx);
-    if (clip_box_unbounded(bb))
-        return 0; // no clip set: Win32 GetClipRgn reports "no clipping region"
-    RECT rcClip;
-    rcClip.left = (LONG)floor(bb.origin.x + 0.5);
-    rcClip.top = (LONG)floor(bb.origin.y + 0.5);
-    rcClip.right = (LONG)floor(bb.origin.x + bb.size.width + 0.5);
-    rcClip.bottom = (LONG)floor(bb.origin.y + bb.size.height + 0.5);
-    HRGN rgnSrc = CreateRectRgnIndirect(&rcClip);
-    CombineRgn(hrgn, rgnSrc, nullptr, RGN_COPY);
-    DeleteObject(rgnSrc);
-    return GetRgnBox(hrgn,NULL) == NULLREGION ? 0 : 1;
+    /* 从精确记账导出完整 region(当前逻辑坐标)，与 CG 的精确裁剪同一口径。
+     * 只报 bbox 会让 SOUI 把 CG 空洞里的行误判为可见 -> 整行文字消失。 */
+    if (hdc->hClipRgn)
+    {
+        CombineRgn(hrgn, hdc->hClipRgn, NULL, RGN_COPY);
+        return GetRgnBox(hrgn, NULL) == NULLREGION ? 0 : 1;
+    }
+    // 未设裁剪：按 Win32 返回"无裁剪区"。
+    return 0;
 }
 
 int SelectClipRgn(HDC hdc, HRGN hrgn)
@@ -2011,35 +2077,29 @@ int SelectClipRgn(HDC hdc, HRGN hrgn)
     // apply with the active CTM so the region is interpreted in the current
     // logical space (see the clip semantics note above calc_total)
     ApplyRegion(hdc->cgCtx, hrgn);
+    // 同步精确记账：替换语义，存当前逻辑坐标原样；NULL=移除裁剪。
+    if (hdc->hClipRgn)
+    {
+        DeleteObject(hdc->hClipRgn);
+        hdc->hClipRgn = NULL;
+    }
+    if (hrgn)
+        hdc->hClipRgn = appleClipCopy(hrgn);
     /* hrgn == NULL 是 Win32 规定的「移除裁剪区」入参（ApplyRegion 已经支持），
      * 不能拿它去问包围盒类型：GetRgnBox → GDI_GetObjPtr 会直接解引用空句柄。
      * 移除后裁剪区就是整个绘制面，按 SIMPLEREGION 回报，与其余后端口径一致。 */
     return hrgn ? GetRgnBox(hrgn, NULL) : SIMPLEREGION;
 }
 
-// 将区域作为交集应用到 CG context（不 reset clip，直接 CGContextClipToRects）。
-// CGContextClipToRects 的语义是：result = current_clip ∩ rects，正好等于 RGN_AND。
-// hRgn 是当前逻辑坐标区域，在当前 CTM 下直接应用即可（CG 在 CTM 下解释 rect）。
-static void ApplyRegionIntersect(HDC hdc, HRGN hRgn)
+// 当前绘制面的完整区域（逻辑坐标）。RGN_AND/RGN_DIFF 在无记账时需要它作为
+// "当前 clip = 全集"的初值，与 cairo 后端 GetClipRgn 未设裁剪时返回 0 后由
+// 调用方把 input 当作全集处理保持一致。
+static HRGN appleSurfaceRgn(HDC hdc)
 {
-    CGContextRef ctx = hdc->cgCtx;
-    if (!ctx)
-        return;
-    DWORD dwCount = GetRegionData(hRgn, 0, nullptr);
-    if (dwCount == 0)
-        return;
-    RGNDATA *pData = (RGNDATA *)malloc(dwCount);
-    GetRegionData(hRgn, dwCount, pData);
-    RECT *pRc = (RECT *)pData->Buffer;
-    CGRect *rects = (CGRect *)malloc(sizeof(CGRect) * pData->rdh.nCount);
-    for (int i = 0; i < pData->rdh.nCount; i++)
-    {
-        rects[i] = CGRectMake(pRc->left, pRc->top, pRc->right - pRc->left, pRc->bottom - pRc->top);
-        pRc++;
-    }
-    CGContextClipToRects(ctx, rects, pData->rdh.nCount);
-    free(rects);
-    free(pData);
+    GdiBitmap *bmp = (GdiBitmap *)GetGdiObjPtr(hdc->bmp);
+    int w = bmp ? bmp->width : 0;
+    int h = bmp ? bmp->height : 0;
+    return CreateRectRgn(0, 0, w, h);
 }
 
 // Win32 clip APIs report how complex the resulting clip is (NULLREGION /
@@ -2066,33 +2126,34 @@ int ExtSelectClipRgn(HDC hdc, HRGN hrgn, int mode)
 {
     if (!hdc->cgCtx)
         return 0;
+    /* 所有模式走同一条路径：读当前记账(无记账=全集) → 布尔算完整结果 →
+     * 一次性 ApplyRegion(精确) → 记账=同一份结果。CG 真裁剪与 GetClipRgn
+     * 由同一份 region 决定，从根上杜绝两侧分叉。 */
+    HRGN rgnNow = CreateRectRgn(0, 0, 0, 0);
+    if (hdc->hClipRgn)
+        CombineRgn(rgnNow, hdc->hClipRgn, NULL, RGN_COPY);
+    else if (mode != RGN_COPY)       // 未设裁剪 = 全集，供 AND/DIFF/OR/XOR 求交
+        CombineRgn(rgnNow, appleSurfaceRgn(hdc), NULL, RGN_COPY);
+
+    int ret;
     if (mode == RGN_COPY)
     {
-        ApplyRegion(hdc->cgCtx, hrgn);
-        return RegionType(hrgn);
-    }
-    else if (mode == RGN_AND)
-    {
-        // RGN_AND: result = current_clip ∩ input_region
-        // 直接用 CGContextClipToRects 做交集，不通过 GetClipRgn 获取包围盒。
-        // GetClipRgn 只返回包围盒（CGContextGetClipBoundingBox），当 current_clip
-        // 是非矩形时，包围盒大于实际 clip，导致结果 clip 过大。
-        // CGContextClipToRects 的语义本身就是交集，直接使用即可。
-        ApplyRegionIntersect(hdc, hrgn);
-        return RegionType(hrgn);
+        if (hrgn)
+            CombineRgn(rgnNow, hrgn, NULL, RGN_COPY);
+        else
+            CombineRgn(rgnNow, appleSurfaceRgn(hdc), NULL, RGN_COPY); // NULL+COPY = 移除裁剪(全集)
+        ret = hrgn ? RegionType(hrgn) : SIMPLEREGION;
     }
     else
     {
-        // combine in the current logical space: GetClipRgn exports the clip
-        // bounding box in user coordinates and ApplyRegion maps it back
-        // through the CTM (see the clip semantics note above calc_total)
-        HRGN rgnNow = CreateRectRgn(0, 0, 0, 0);
-        GetClipRgn(hdc, rgnNow);
-        int ret = CombineRgn(rgnNow, rgnNow, hrgn, mode);
-        ApplyRegion(hdc->cgCtx, rgnNow);
-        DeleteObject(rgnNow);
-        return ret;
+        ret = CombineRgn(rgnNow, rgnNow, hrgn, mode);
     }
+
+    ApplyRegion(hdc->cgCtx, rgnNow);
+    if (hdc->hClipRgn) { DeleteObject(hdc->hClipRgn); hdc->hClipRgn = NULL; }
+    hdc->hClipRgn = appleClipCopy(rgnNow);
+    DeleteObject(rgnNow);
+    return ret;
 }
 
 int ExcludeClipRect(HDC hdc, int left, int top, int right, int bottom)
@@ -4780,10 +4841,15 @@ BOOL SetViewportOrgEx(HDC hdc, int x, int y, LPPOINT lppt)
         lppt->x = hdc->ptOrigin.x;
         lppt->y = hdc->ptOrigin.y;
     }
+    int dx = x - hdc->ptOrigin.x;
+    int dy = y - hdc->ptOrigin.y;
     CGAffineTransform oldTotal = calc_total(hdc);
     hdc->ptOrigin.x = x;
     hdc->ptOrigin.y = y;
     update_transform(hdc, oldTotal);
+    /* CG bbox 在新视口下自动平移 (-dx,-dy)（同一设备裁剪区的逻辑重表达），
+     * 记账 region 必须同步平移，否则 GetClipRgn 与 CG 真裁剪脱节。 */
+    appleClipOffset(hdc, -dx, -dy);
     return TRUE;
 }
 

@@ -2,25 +2,37 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+//#include <stdlib.h>
+//#include <limits.h>
+//#include <dlfcn.h>
 #include <string>
 #include <vector>
 
 #include "tostring.h"
 #include "debug.h"
+#include "coffparser.h"
 #define kLogTag "version"
 
 /* VERSION.dll 的 POSIX 实现。
  *
- * 版本信息只存在于 PE 镜像的 RT_VERSION 资源里，是一棵 VS_VERSIONINFO 树。
- * 这里做两件事：把文件按 PE 镜像读一遍（MZ -> PE 头 -> 数据目录 -> 段表 ->
- * 资源目录），然后在树里按路径取节点。
+ * 版本信息只存在于 RT_VERSION 资源里，是一棵 VS_VERSIONINFO 树。POSIX 有两个来源：
  *
- * 为什么不复用 coffparser（WindResResourceParser）：它解析的是 COFF **目标文件**
- * （.o/.obj），文件开头就是 COFF 头；PE 镜像前面还有 DOS 头、PE 头、可选头，
- * 资源段位置要走数据目录。两者布局不同，硬套只会得到"找不到资源"。
+ *   1) 文件本身是 PE 镜像（交叉编译产物、或调用方确实在查一个 Windows 文件）：
+ *      按 MZ -> PE 头 -> 数据目录 -> 段表 -> 资源目录读文件里的资源段。
+ *   2) 文件是本进程的 ELF/Mach-O 可执行文件或已加载的共享库：版本资源由 windres
+ *      把 .rc 编译成 COFF，再由 __cmake/windres.cmake 以数据块形式链进映像。此时
+ *      镜像头里没有资源目录，改用 swinx 的资源系统（FindResourceExW）取 RT_VERSION。
+ *      这正是 Linux/macOS 上"读自己 exe 的版本号"的常规路径。
  *
- * 对 ELF 等非 PE 文件，本函数如实返回"没有版本资源"（GetFileVersionInfoSize
- * 返回 0），而不是编一份版本号出来 —— POSIX 上的 .so 确实没有这种资源。
+ * 为什么不复用 coffparser（WindResResourceParser）解析 PE 文件：它解析的是 COFF
+ * **目标文件或链接进 ELF 的资源数据**，文件开头就是 COFF 头；PE 镜像前面还有 DOS
+ * 头、PE 头、可选头，资源段位置要走数据目录。两者布局不同，硬套只会得到"找不到
+ * 资源"。所以 PE 文件走本文件的读取器，rc 数据走资源系统，两条路各用各的解析器。
+ *
+ * 对 ELF 文件，还会按符号表定位 _binary_soui_coff_o_start/_end，把链接进文件的
+ * COFF 资源数据块重新解析出来，因此可以查询任意带资源的工具可执行文件，而不只是
+ * 当前进程。既不是 PE、也没有嵌入资源的 ELF（例如系统的 .so）仍如实返回"没有
+ * 版本资源"（GetFileVersionInfoSize 返回 0），而不是编一份版本号出来。
  *
  * ⚠️ 宽度：资源里的字符串恒为 UTF-16，而 swinx 的 WCHAR 在 POSIX 上是 4 字节。
  * 所以字符串值必须先解码到 WCHAR 缓冲再返回，绝不能让调用方按 WCHAR* 去读
@@ -168,6 +180,73 @@ bool readWholeFile(const std::string &path, std::vector<uint8_t> &data)
     return true;
 }
 
+/* ---- 从模块的 rc 资源里取版本信息 ---- */
+
+bool sameFile(const std::string &a, const std::string &b)
+{
+    if (a == b)
+        return true;
+    char realA[PATH_MAX];
+    char realB[PATH_MAX];
+    if (!realpath(a.c_str(), realA) || !realpath(b.c_str(), realB))
+        return false;
+    return strcmp(realA, realB) == 0;
+}
+
+/* 找出 fileName 对应的已加载模块。只认主程序与已经加载的共享库：读版本不该为了
+ * 查资源去加载/卸载一份映像（卸载后资源解析器也随模块失效）。RTLD_NOLOAD 成功
+ * 时不增加引用计数，所以这里不做 dlclose。 */
+HMODULE findLoadedModule(const std::wstring &fileName)
+{
+    HMODULE hMain = GetModuleHandleW(NULL);
+    wchar_t exePath[MAX_PATH];
+    if (hMain && GetModuleFileNameW(NULL, exePath, MAX_PATH) > 0)
+    {
+        std::string wanted, current;
+        tostring(fileName.c_str(), -1, wanted);
+        tostring(exePath, -1, current);
+        if (sameFile(wanted, current))
+            return hMain;
+    }
+
+#ifdef RTLD_NOLOAD
+    std::string path;
+    tostring(fileName.c_str(), -1, path);
+    return (HMODULE)dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+#else
+    return NULL;
+#endif
+}
+
+/* windres 把 .rc 编译成 COFF，再以数据块形式链进映像；swinx 的资源系统按
+ * type/name/language 建立索引。标准 rc 里 VS_VERSION_INFO 的名字恒为 1
+ * （winver.h 的宏），类型是 RT_VERSION(16)。 */
+bool extractVersionResourceFromModule(const std::wstring &fileName, std::vector<uint8_t> &resource)
+{
+    HMODULE hModule = findLoadedModule(fileName);
+    if (!hModule)
+        return false;
+
+    // RT_VERSION 在 resapi.h 里是 MAKEINTRESOURCE(16)，ANSI 构建下会被展开成
+    // char*；这里固定走 W 版 API，所以直接用 MAKEINTRESOURCEW。
+    HRSRC hRes = FindResourceExW(hModule, MAKEINTRESOURCEW(16), MAKEINTRESOURCEW(1), 0);
+    if (!hRes)
+        return false;
+
+    DWORD size = SizeofResource(hModule, hRes);
+    if (!size)
+        return false;
+
+    HGLOBAL hData = LoadResource(hModule, hRes);
+    const void *data = hData ? LockResource(hData) : NULL;
+    if (!data)
+        return false;
+
+    const uint8_t *bytes = (const uint8_t *)data;
+    resource.assign(bytes, bytes + size);
+    return true;
+}
+
 /* ---- 最小 PE 镜像读取 ---- */
 
 struct PeImage
@@ -310,7 +389,173 @@ bool findVersionLeaf(const PeImage &pe, ResourceLeaf &leaf)
     return leaf.size != 0;
 }
 
-// 抽出 RT_VERSION 里那份版本资源
+// 从 ELF 可执行文件本身读版本资源：windres 把 .rc 编成 COFF 后，以二进制数据块
+// 链进 ELF，并导出 _binary_soui_coff_o_start/_end。查找当前进程之外的工具 exe
+// （例如输入法工具菜单里的 PlEditor/CompBuilder）时，不能走 dlsym，只能按 ELF
+// 的符号表和节表把这段 COFF 数据块从文件里取出来。
+#if defined(__ELF__)
+struct ElfSectionInfo
+{
+    uint32_t type;
+    uint32_t link;
+    uint64_t addr;
+    uint64_t offset;
+    uint64_t size;
+    uint64_t entsize;
+};
+
+inline uint16_t elfRead16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+inline uint32_t elfRead32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+inline uint64_t elfRead64(const uint8_t *p)
+{
+    return (uint64_t)elfRead32(p) | ((uint64_t)elfRead32(p + 4) << 32);
+}
+
+bool elfReadSections(const std::vector<uint8_t> &image, std::vector<ElfSectionInfo> &sections)
+{
+    if (image.size() < 64 || memcmp(image.data(), "\x7f" "ELF", 4) != 0)
+        return false;
+    bool is64 = image[4] == 2;
+    if ((!is64 && image[4] != 1) || image[5] != 1) // 只支持小端
+        return false;
+
+    uint64_t shoff = is64 ? elfRead64(image.data() + 0x28) : elfRead32(image.data() + 0x20);
+    uint16_t shentsize = is64 ? elfRead16(image.data() + 0x3A) : elfRead16(image.data() + 0x2E);
+    uint16_t shnum = is64 ? elfRead16(image.data() + 0x3C) : elfRead16(image.data() + 0x30);
+    const uint16_t minEntSize = is64 ? 64 : 40;
+    if (!shoff || shentsize < minEntSize || !shnum)
+        return false;
+    if (shoff > image.size() || (uint64_t)shentsize * shnum > image.size() - shoff)
+        return false;
+
+    sections.resize(shnum);
+    for (uint16_t i = 0; i < shnum; ++i)
+    {
+        const uint8_t *p = image.data() + shoff + (uint64_t)i * shentsize;
+        ElfSectionInfo &s = sections[i];
+        s.type = elfRead32(p + 4);
+        if (is64)
+        {
+            s.addr = elfRead64(p + 16);
+            s.offset = elfRead64(p + 24);
+            s.size = elfRead64(p + 32);
+            s.link = elfRead32(p + 40);
+            s.entsize = elfRead64(p + 56);
+        }
+        else
+        {
+            s.addr = elfRead32(p + 12);
+            s.offset = elfRead32(p + 16);
+            s.size = elfRead32(p + 20);
+            s.link = elfRead32(p + 24);
+            s.entsize = elfRead32(p + 36);
+        }
+    }
+    return true;
+}
+
+bool elfFindSymbol(const std::vector<uint8_t> &image, const std::vector<ElfSectionInfo> &sections,
+                   bool is64, const char *name, uint64_t &value)
+{
+    size_t nameLen = strlen(name);
+    const uint16_t minEntSize = is64 ? 24 : 16;
+    for (size_t i = 0; i < sections.size(); ++i)
+    {
+        const ElfSectionInfo &sym = sections[i];
+        if (sym.type != 2 && sym.type != 11) // SHT_SYMTAB / SHT_DYNSYM
+            continue;
+        if (sym.link >= sections.size())
+            continue;
+        const ElfSectionInfo &str = sections[sym.link];
+        if (sym.offset > image.size() || sym.size > image.size() - sym.offset)
+            continue;
+        if (str.offset > image.size() || str.size > image.size() - str.offset)
+            continue;
+
+        size_t entSize = sym.entsize ? (size_t)sym.entsize : (size_t)minEntSize;
+        if (entSize < minEntSize || entSize > sym.size)
+            continue;
+        size_t count = (size_t)(sym.size / entSize);
+        for (size_t j = 0; j < count; ++j)
+        {
+            const uint8_t *p = image.data() + sym.offset + j * entSize;
+            uint32_t nameOff = elfRead32(p);
+            if (!nameOff || nameOff >= str.size || nameLen >= str.size - nameOff)
+                continue;
+            const uint8_t *strBase = image.data() + str.offset;
+            if (memcmp(strBase + nameOff, name, nameLen) != 0 || strBase[nameOff + nameLen] != 0)
+                continue;
+            value = is64 ? elfRead64(p + 8) : elfRead32(p + 4);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool elfValueToOffset(const std::vector<ElfSectionInfo> &sections, uint64_t value, uint64_t &offset)
+{
+    for (size_t i = 0; i < sections.size(); ++i)
+    {
+        const ElfSectionInfo &s = sections[i];
+        if (s.size && value >= s.addr && value - s.addr < s.size)
+        {
+            offset = s.offset + (value - s.addr);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool extractVersionResourceFromElfImage(const std::vector<uint8_t> &image, std::vector<uint8_t> &resource)
+{
+    std::vector<ElfSectionInfo> sections;
+    if (!elfReadSections(image, sections))
+        return false;
+
+    bool is64 = image[4] == 2;
+    uint64_t startValue = 0, endValue = 0;
+    if (!elfFindSymbol(image, sections, is64, "_binary_soui_coff_o_start", startValue))
+        return false;
+    if (!elfFindSymbol(image, sections, is64, "_binary_soui_coff_o_end", endValue))
+        return false;
+
+    uint64_t startOffset = 0, endOffset = 0;
+    if (!elfValueToOffset(sections, startValue, startOffset))
+        return false;
+    if (!elfValueToOffset(sections, endValue, endOffset))
+        return false;
+    if (endOffset <= startOffset || endOffset > image.size())
+        return false;
+
+    WindResResourceParser parser(image.data() + startOffset, image.data() + endOffset);
+    if (!parser.Parse(FALSE))
+        return false;
+    HRSRC hRes = parser.FindResourceW(NULL, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16), 0);
+    if (!hRes)
+        return false;
+    uint32_t size = parser.SizeofResource(NULL, hRes);
+    if (!size)
+        return false;
+    HGLOBAL hData = parser.LoadResource(NULL, hRes);
+    const void *data = WindResResourceParser::LockResource(hData);
+    if (!data)
+        return false;
+
+    const uint8_t *bytes = (const uint8_t *)data;
+    resource.assign(bytes, bytes + size);
+    return true;
+}
+#endif // __ELF__
+
+// 抽出 RT_VERSION 里那份版本资源：PE 文件读资源段，ELF/Mach-O 读链接进去的 rc 数据
 bool extractVersionResource(const wchar_t *fileName, std::vector<uint8_t> &resource)
 {
     if (!fileName)
@@ -322,16 +567,21 @@ bool extractVersionResource(const wchar_t *fileName, std::vector<uint8_t> &resou
     std::vector<uint8_t> image;
     if (!readWholeFile(path, image))
     {
-        SLOG_FMTW("cannot read %s", path.c_str());
-        return false;
+        // 读不到文件时仍按模块名（例如 "ntdll.dll"）再试一次已加载模块
+        return extractVersionResourceFromModule(fileName, resource);
     }
 
     PeImage pe;
     if (!openPeImage(image, pe))
     {
-        // ELF（POSIX 上的 .so/可执行文件）本来就没有版本资源，不是错误路径
-        SLOG_FMTW("%s is not a PE image, no version resource", path.c_str());
-        return false;
+        // ELF/Mach-O：版本资源不在镜像头里，而在 windres 编译进模块的 rc 数据里。
+        // 先尝试直接解析文件里的 ELF 数据块（可读取任意工具 exe），失败再回退到
+        // 已加载模块（Mach-O 或未导出符号的场景）。
+#if defined(__ELF__)
+        if (extractVersionResourceFromElfImage(image, resource))
+            return true;
+#endif
+        return extractVersionResourceFromModule(fileName, resource);
     }
 
     ResourceLeaf leaf;

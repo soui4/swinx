@@ -15,6 +15,10 @@
 #define _GNU_SOURCE 1
 #include "framebuffer.h"
 
+#include "wndobj.h"
+#include "clsmgr.h"
+#include "cmnctl32/builtin_classname.h"
+
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -25,6 +29,13 @@
 #include <time.h>
 
 #ifdef SWINX_HAVE_WAYLAND_CLIENT
+/* basetyps.h 在 C++ 下把 interface 定义成 __STRUCT__（Win32 COM 兼容），
+ * 而 wayland-client-protocol.h 里 interface 是参数名，宏展开会让
+ * wl_registry_bind 等原型变形。进入 wayland 头前临时撤掉，出来后再恢复。 */
+#ifdef interface
+#define SWINX_WL_RESTORE_INTERFACE_MACRO 1
+#undef interface
+#endif
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
 #if defined(SWINX_HAVE_TEXT_INPUT_V3)
@@ -33,6 +44,10 @@
 #if defined(SWINX_HAVE_FRACTIONAL_SCALE)
 #include "viewporter-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
+#endif
+#ifdef SWINX_WL_RESTORE_INTERFACE_MACRO
+#undef SWINX_WL_RESTORE_INTERFACE_MACRO
+#define interface __STRUCT__
 #endif
 #include <fcntl.h>
 #include <poll.h>
@@ -1107,17 +1122,16 @@ static void toplevel_configure(void *data, struct xdg_toplevel *,
     if (states)
     {
         const uint32_t *p = (const uint32_t *)states->data;
-        for (size_t i = 0; i + sizeof(uint32_t) <= states->size; ++i, ++p)
+        /* states 是 uint32_t 数组：步进必须按 4 字节，原来的 ++i 会把数组后面的
+         * 内存当状态值读进来。XDG_TOPLEVEL_STATE_* 是生成的协议头里的**枚举
+         * 常量**而不是宏，不能用 #ifdef 判断存在性——那样整段解码都被预处理器
+         * 删掉，configure 回告永远是 0，CSD 的还原按钮图标就不会出现。 */
+        for (size_t i = 0; i + sizeof(uint32_t) <= states->size;
+             i += sizeof(uint32_t), ++p)
         {
-#ifdef XDG_TOPLEVEL_STATE_MAXIMIZED
             if (*p == XDG_TOPLEVEL_STATE_MAXIMIZED)  st |= SWINX_WL_TOPSTATE_MAXIMIZED;
-#endif
-#ifdef XDG_TOPLEVEL_STATE_MINIMIZED
-            if (*p == XDG_TOPLEVEL_STATE_MINIMIZED)  st |= SWINX_WL_TOPSTATE_MINIMIZED;
-#endif
-#ifdef XDG_TOPLEVEL_STATE_FULLSCREEN
+            /* xdg-shell 没有 MINIMIZED 状态枚举：最小化由 compositor 自己记录。 */
             if (*p == XDG_TOPLEVEL_STATE_FULLSCREEN) st |= SWINX_WL_TOPSTATE_FULLSCREEN;
-#endif
         }
     }
     s->toplevelStates = st;
@@ -2837,6 +2851,21 @@ static void popup_role_destroy(SwinxWlSurface *s, bool recreate)
     s->popHasAnchor = 0;
 }
 
+/* 只有菜单类 popup 需要输入抓取：tooltip 等提示窗抓取后会抢走别处的指针
+ * 事件，反而更糟。菜单窗口在 swinx 里统一注册为 WC_MENUA。 */
+static int popupNeedsInputGrab(SwinxWlSurface *s)
+{
+    if (!s || !s->hwnd)
+        return 0;
+    WndObj wnd = WndMgr::fromHwnd((HWND)s->hwnd);
+    if (!wnd || !wnd->clsAtom)
+        return 0;
+    char szClass[64] = { 0 };
+    if (!ClassMgr::instance()->get_atom_name(wnd->clsAtom, szClass, (int)sizeof(szClass) - 1))
+        return 0;
+    return strcmp(szClass, WC_MENUA) == 0;
+}
+
 void SwinxWlSurfaceSetPopAnchor(SwinxWlSurface *s, void *parentHwnd,
                                 int anchorX, int anchorY, int anchorW, int anchorH,
                                 int winX, int winY, int winW, int winH)
@@ -2911,6 +2940,38 @@ void SwinxWlSurfaceSetPopAnchor(SwinxWlSurface *s, void *parentHwnd,
         return;
     }
     xdg_popup_add_listener(s->popup, &xdg_popup_listener, s);
+    /* xdg_popup 只有在持有 grab 时，用户点击窗口外才会收到 xdg_popup.done；
+     * 没有 grab 时点当前编辑器等其它窗口，合成器不会通知我们，菜单就一直
+     * 留在屏幕上（Windows 的 TrackPopupMenu 自带鼠标捕获，点外部会关闭）。
+     * grab 必须用最近一次 pointer button press 的 serial，也就是弹菜单的那
+     * 次右键；找不到指针所在 seat 时退回 serial 最新的 seat。 */
+    if (popupNeedsInputGrab(s))
+    {
+        WlSeat *grabSeat = NULL;
+        for (int i = 0; i < g.nSeats; ++i)
+        {
+            WlSeat *seat = &g.seats[i];
+            if (!seat->seat || !seat->pressSerial)
+                continue;
+            if (!grabSeat)
+            {
+                grabSeat = seat;
+                continue;
+            }
+            int seatOnParent = seat->focus && s->popParent && seat->focus == s->popParent->hwnd;
+            int bestOnParent = grabSeat->focus && s->popParent && grabSeat->focus == s->popParent->hwnd;
+            if (seatOnParent != bestOnParent)
+            {
+                if (seatOnParent)
+                    grabSeat = seat;
+                continue;
+            }
+            if (seat->pressSerial > grabSeat->pressSerial)
+                grabSeat = seat;
+        }
+        if (grabSeat)
+            xdg_popup_grab(s->popup, grabSeat->seat, grabSeat->pressSerial);
+    }
     s->needFull = 1;
     /* 隐藏时走的是 popup_role_destroy(false)：挂在它上面的 wl_subsurface 会被
      * 一并摘掉（协议不允许 subsurface 引用已销毁的父 surface）。重新 map 时
@@ -3220,6 +3281,10 @@ void SwinxWlSurfaceSetState(SwinxWlSurface *s, unsigned int stateMask)
         return;
     /* mask 是"期望的完整状态集"：未置位的项要显式撤销，否则 SW_RESTORE 后
      * 合成器仍保持 maximized。configure 会把最终状态回投给 SConnection。 */
+    const unsigned int kStateBits = SWINX_WL_TOPSTATE_MAXIMIZED |
+                                    SWINX_WL_TOPSTATE_FULLSCREEN |
+                                    SWINX_WL_TOPSTATE_MINIMIZED;
+    unsigned int oldStates = s->toplevelStates;
     if (stateMask & SWINX_WL_TOPSTATE_MAXIMIZED)
         xdg_toplevel_set_maximized(s->toplevel);
     else
@@ -3236,7 +3301,7 @@ void SwinxWlSurfaceSetState(SwinxWlSurface *s, unsigned int stateMask)
         xdg_toplevel_set_minimized(s->toplevel);
 #endif
     }
-    else if (s->toplevelStates & SWINX_WL_TOPSTATE_MINIMIZED)
+    else if (oldStates & SWINX_WL_TOPSTATE_MINIMIZED)
     {
         /* 协议只有 set_minimized，没有 unset_minimized；恢复只能请合成器
          * 重新激活（GTK/SDL 同款做法）。需要 pointer/keyboard seat。 */
@@ -3248,6 +3313,10 @@ void SwinxWlSurfaceSetState(SwinxWlSurface *s, unsigned int stateMask)
 #endif
         }
     }
+    /* 缓存同步乐观更新为请求的状态：CSD 标题栏和按钮点击都直接读它，点下
+     * maximize/restore 时图标立刻翻转，不用等下一轮 configure。合成器的最终
+     * 状态仍会由 toplevel_configure 覆盖回来。 */
+    s->toplevelStates = (stateMask & kStateBits) | (oldStates & ~kStateBits);
 }
 
 unsigned int SwinxWlSurfaceGetState(SwinxWlSurface *s)

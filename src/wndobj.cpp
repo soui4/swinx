@@ -56,6 +56,7 @@ _Window::~_Window()
 {
 #if defined(SWINX_USE_X11)
     assert(plat.cmap == 0);
+    assert(plat.backing.pixmap == 0);
 #elif defined(SWINX_USE_WAYLAND)
     assert(plat.frame == 0);
     assert(plat.frameContent == 0);

@@ -150,7 +150,7 @@ public:
         m_resourceMap.clear();
     }
 
-    BOOL Parse() ;
+    BOOL Parse(BOOL bVerbose = TRUE) ;
 
     // 兼容Windows API的函数
 

@@ -951,6 +951,14 @@ typedef LPOSVERSIONINFOEXA LPOSVERSIONINFOEX;
 
     UINT WINAPI MapVirtualKeyEx(UINT uCode, UINT uMapType, HKL dwhkl);
 
+    SHORT WINAPI VkKeyScanA(CHAR ch);
+    SHORT WINAPI VkKeyScanW(WCHAR ch);
+#ifdef UNICODE
+#define VkKeyScan VkKeyScanW
+#else
+#define VkKeyScan VkKeyScanA
+#endif // UNICODE
+
     LONG WINAPI CompareFileTime(const FILETIME *ft1, const FILETIME *ft2);
 
     BOOL WINAPI SystemParametersInfoA(UINT action, UINT val, void *ptr, UINT winini);

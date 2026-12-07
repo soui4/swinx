@@ -1105,6 +1105,9 @@ class ChildStatusMgr {
 // O_NONBLOCK 保证永不阻塞），收尸与登记移到排水线程的普通上下文完成。
 // 等待方（proc_event 命名事件的 FIFO select）零改动。
 static int s_sigchld_pipe[2] = { -1, -1 }; // [0]=排水线程阻塞读, [1]=handler 非阻塞写
+static std::atomic<bool> s_sigchld_stop(false);
+static pthread_t s_sigchld_tid;
+static bool s_sigchld_joinable = false;
 
 static void sigchld_handler(int signo __attribute__((unused)))
 {
@@ -1127,6 +1130,8 @@ static void *sigchld_drain_thread(void * /*unused*/)
         } while (nRet == -1 && errno == EINTR);
         if (nRet <= 0)
             break; // 写端被关闭/管道异常：线程退出，不再收尸（仅进程收尾期可能发生）
+        if (s_sigchld_stop.load(std::memory_order_acquire))
+            break; // 退出流程已置停止标志：这一字节只用于唤醒本线程，不再碰全局句柄表
 
         // 普通上下文：可安全取 std::mutex / 句柄表写锁 / 分配内存。
         // SIGCHLD 是合并型信号，循环收尸保证多个子进程退出一个不漏；
@@ -1144,6 +1149,31 @@ static void *sigchld_drain_thread(void * /*unused*/)
         }
     }
     return nullptr;
+}
+
+// 进程退出时必须先停掉排水线程：它在普通上下文里调用 CreateEventA，会访问
+// libswinx 的全局句柄表（sysobjs.cpp 的 s_globalHandleTable），而该表在 DSO
+// 的静态析构里被 delete/置空。原先线程是 detached 的，没人等它结束；若进程
+// 正在 exit() 时恰有子进程退出，线程就会在表析构之后写入锁指针（实测
+// SharedMemory::getRwLock() 读 0x38 处 SIGSEGV）。
+//
+// 正常路径由 sysobjs.cpp 在 GLobalHandleTable 析构函数开头调用，此时表仍完整；
+// 这里也通过 atexit 注册一次作为兜底，重复调用是幂等的。
+// 不能只靠 atexit：跨 DSO 的回调与静态析构并不保证全局 LIFO 顺序，实测
+// "mutex lock failed: Invalid argument" 就是排水线程撞上已析构的同步对象。
+// 自管道写端保持打开：信号处理器随时可能再写一个字节，join 之后无人读取也
+// 无害；这里不 close，避免信号处理器写到已复用的 fd 上。
+void swinx_stop_sigchld_drain_thread(void)
+{
+    s_sigchld_stop.store(true, std::memory_order_release);
+    char b = 1;
+    ssize_t nRet = write(s_sigchld_pipe[1], &b, 1); // 唤醒阻塞在 read 的排水线程
+    (void)nRet;
+    if (s_sigchld_joinable)
+    {
+        pthread_join(s_sigchld_tid, NULL);
+        s_sigchld_joinable = false;
+    }
 }
 
 static std::mutex s_mutex_sigchild;
@@ -1171,7 +1201,7 @@ int install_sigchld_handler()
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    // 不能用 DETACHED：退出流程需要在全局句柄表析构前 join 该线程。
     pthread_t tid;
     int nRet = pthread_create(&tid, &attr, sigchld_drain_thread, nullptr);
     pthread_attr_destroy(&attr);
@@ -1185,6 +1215,9 @@ int install_sigchld_handler()
         SLOG_STMW() << "sigchld drain thread create failed, errno=" << nRet;
         return -1;
     }
+    s_sigchld_tid = tid;
+    s_sigchld_joinable = true;
+    atexit(swinx_stop_sigchld_drain_thread);
 
     struct sigaction sa;
     sa.sa_handler = sigchld_handler;
@@ -2031,6 +2064,23 @@ BOOL WINAPI SystemParametersInfoA(UINT action, UINT val __attribute__((unused)),
     // todo:hjx
     switch (action)
     {
+    case SPI_GETWORKAREA:
+    {
+        /* No window manager insets are known here, so the work area is the
+         * whole primary screen. SOUI's input-method window clamps its
+         * candidate rectangle against this rect; returning an empty rect
+         * would push it off-screen. */
+        RECT *rc = (RECT *)ptr;
+        if (!rc)
+            return FALSE;
+        SConnection *conn = SConnMgr::instance()->getConnection();
+        HMONITOR hMonitor = conn->GetScreen(0);
+        rc->left = 0;
+        rc->top = 0;
+        rc->right = conn->GetScreenWidth(hMonitor);
+        rc->bottom = conn->GetScreenHeight(hMonitor);
+        return TRUE;
+    }
     case SPI_GETWHEELSCROLLLINES:
     {
         unsigned int *pv = (unsigned int *)ptr;

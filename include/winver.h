@@ -5,10 +5,14 @@
 
 /* winver.h —— VERSION.dll 的版本资源查询。
  *
- * Windows 的版本信息存在 PE 的 RT_VERSION 资源里，是一棵 VS_VERSIONINFO 树：
+ * 版本信息存在 RT_VERSION 资源里，是一棵 VS_VERSIONINFO 树：
  * 根节点带一个 VS_FIXEDFILEINFO 定长块，子节点按 StringFileInfo\<langcp>\<名>
- * 再按 Translation 分组。swinx 复用 coffparser 的 PE 资源目录解析，不另写
- * 一份 PE 解析。
+ * 再按 Translation 分组。
+ *
+ * POSIX 上有两个来源，由 src/platform/posix/version.cpp 分别处理：
+ *   - 目标是 PE 文件（交叉编译产物）时，解析镜像里的资源目录；
+ *   - 目标是本进程的 ELF/Mach-O（或已加载共享库）时，windres 已把 .rc 编译成
+ *     COFF 数据链进映像，改由 swinx 的资源系统（FindResourceExW）取 RT_VERSION。
  *
  * 注意一处宽度差异：资源里的字符串恒为 UTF-16，而 swinx 的 WCHAR 在 POSIX 上
  * 是 4 字节。所以字符串值不能直接指向资源内存在返回，必须先解码——见

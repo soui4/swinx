@@ -248,8 +248,29 @@ UINT SConnection::MapVirtualKey(UINT uCode, UINT type) const {
         ret = convertKeyCodeToVK(uCode);
         break;
     case MAPVK_VK_TO_CHAR: {
-        UINT scanCode = convertVKToKeyCode(uCode);
-        ret = scanCodeToChar(scanCode, 0);
+        // scanCodeToChar 在 iOS 上刻意保持空实现（WM_CHAR 由 pressesBegan /
+        // insertText 直接投递，见 TranslateMessage 注释）。快捷键控件显示只需要
+        // VK 对应的字符，这里按 US 布局给出，避免标点类快捷键文本为空、
+        // 控件高度塌成边框。
+        ret = 0;
+        if ((uCode >= 'A' && uCode <= 'Z') || (uCode >= '0' && uCode <= '9'))
+            ret = uCode;
+        else {
+            switch (uCode) {
+            case VK_SPACE:      ret = ' ';  break;
+            case VK_OEM_1:      ret = ';';  break;
+            case VK_OEM_PLUS:   ret = '=';  break;
+            case VK_OEM_COMMA:  ret = ',';  break;
+            case VK_OEM_MINUS:  ret = '-';  break;
+            case VK_OEM_PERIOD: ret = '.';  break;
+            case VK_OEM_2:      ret = '/';  break;
+            case VK_OEM_3:      ret = '`';  break;
+            case VK_OEM_4:      ret = '[';  break;
+            case VK_OEM_5:      ret = '\\'; break;
+            case VK_OEM_6:      ret = ']';  break;
+            case VK_OEM_7:      ret = '\''; break;
+            }
+        }
         break;
     }
     default:

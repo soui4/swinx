@@ -493,7 +493,7 @@ SConnection::~SConnection()
         close(m_wakeupPipe[1]);
     m_wakeupPipe[0] = m_wakeupPipe[1] = -1;
 
-    // Finish the cairo xcb device BEFORE disconnecting the X connection:
+     // Finish the cairo xcb device BEFORE disconnecting the X connection:
     // cairo_device_finish runs the xcb backend's finish which closes cached
     // xcb fonts (render_free_glyph_set) and finishes every screen (freeing
     // glyph/pattern/solid-picture caches). Doing this while the connection
@@ -939,6 +939,30 @@ BOOL SConnection::GetKeyboardState(PBYTE lpKeyState)
 
 SHORT SConnection::GetAsyncKeyState(int vk)
 {
+    /* 鼠标按键没有进 m_keyboard 的按键状态表，但 Win32 的 GetAsyncKeyState
+     * 必须能回答 VK_LBUTTON 一族（richedit 的选区扩展、菜单的点击检测都
+     * 依赖它）。按键状态是 X 服务器的全局状态，用 query_pointer 的 mask
+     * 读取，无论事件最终投递给了哪个窗口都能反映按键是否按下。 */
+    if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON)
+    {
+        if (!screen)
+            return 0;
+        xcb_query_pointer_cookie_t cookie = xcb_query_pointer(connection, screen->root);
+        xcb_query_pointer_reply_t *reply = xcb_query_pointer_reply(connection, cookie, NULL);
+        SHORT ret = 0;
+        if (reply)
+        {
+            uint16_t bit = XCB_BUTTON_MASK_1;
+            if (vk == VK_RBUTTON)
+                bit = XCB_BUTTON_MASK_2;
+            else if (vk == VK_MBUTTON)
+                bit = XCB_BUTTON_MASK_3;
+            if (reply->mask & bit)
+                ret = (SHORT)0x8000;
+            free(reply);
+        }
+        return ret;
+    }
     return m_keyboard->getKeyState((BYTE)vk);
 }
 
@@ -1384,6 +1408,103 @@ static void setMotifWmHints(SConnection *c, HWND window, const MotifWmHints &hin
     }
 }
 
+/* 是否需要绕过窗口管理器（X11 override-redirect）：Win32 语义里「不抢焦点
+ * 的浮动工具窗」在 X11 上就是不属于窗口管理器的窗口，位置完全由自己决定。
+ * 输入法的状态栏、候选窗、弹出菜单都属于这一类（swinx 的菜单窗口创建时带
+ * WS_EX_TOOLWINDOW）。
+ *
+ * 它们尤其不能交给窗口管理器：GNOME/mutter 把 override-redirect 窗口一律排
+ * 在受管理窗口之上，一旦被托管就会被自家状态栏压住（实测菜单 stack index
+ * 57、状态栏 69，连 XRaiseWindow 都跨不过这一层）。 */
+static BOOL isOverrideRedirectStyle(DWORD dwExStyle)
+{
+    return (dwExStyle & WS_EX_TOOLWINDOW) != 0;
+}
+
+/* 弹出菜单的键盘焦点得自己拿：菜单是 override-redirect 窗口，窗口管理器
+ * 既不管理它，也就不会给它焦点。客户端直接 XSetInputFocus 就够了（实测
+ * mutter 不会覆盖 override-redirect 窗口的焦点），拿到焦点之后：
+ *
+ *  - 用户点击别的窗口（包括原生 Wayland 窗口）时焦点会被转走，菜单收到
+ *    FocusOut —— 这就是「点到菜单外」的原生信号，XWayland 的指针抓取看不到
+ *    那类点击；
+ *  - 菜单关闭时把焦点还给原来的窗口：焦点是借来的，窗口管理器不知道，
+ *    不会替我们恢复。
+ *
+ * 判断「是不是菜单」不需要额外的样式位：IsMenu() 直接按 swinx 的菜单窗口类
+ * （WC_MENUA，即 "#32768"）判断，正是菜单模块自己的想法。
+ */
+static HWND s_hPopupMenuFocus = 0;
+static xcb_window_t s_popupMenuPrevFocus = XCB_NONE;
+
+/* 本次菜单会话里只有第一个显示出来的菜单窗（根菜单）去借焦点。子菜单显示
+ * 时焦点已经在菜单手上，再借一次就是「从一个菜单窗转到另一个菜单窗」，前台
+ * 窗口会短暂变化，RunMenu 会误以为用户点到了菜单外面。 */
+static BOOL shouldTakeMenuFocus(HWND hWnd)
+{
+    return s_hPopupMenuFocus == 0 && ::IsMenu(hWnd);
+}
+
+static xcb_window_t queryInputFocus(xcb_connection_t *conn)
+{
+    xcb_get_input_focus_reply_t *reply = xcb_get_input_focus_reply(conn, xcb_get_input_focus(conn), nullptr);
+    xcb_window_t focus = reply ? reply->focus : XCB_NONE;
+    free(reply);
+    return focus;
+}
+
+/* 记录弹出前的焦点窗口。必须在 map 之前调用：map 之后 swinx 自己可能已经
+ * 把焦点设到菜单上（ShowWindow 的「自动激活顶层窗」），那时再读就只能读到
+ * 菜单自己，关菜单时等于把焦点还给自己。 */
+static void rememberPopupMenuFocus(SConnection *c)
+{
+    xcb_window_t prev = queryInputFocus(c->connection);
+    /* PointerRoot / None / 根窗口都不代表某个真实持有输入的窗口，不值得还原。 */
+    if (prev == XCB_NONE || prev == XCB_INPUT_FOCUS_POINTER_ROOT || prev == XCB_INPUT_FOCUS_NONE
+        || prev == c->screen->root)
+        prev = XCB_NONE;
+    s_popupMenuPrevFocus = prev;
+}
+
+/* 菜单可见之后才能设焦点：XSetInputFocus 对未映射窗口会报 BadMatch。 */
+static void takePopupMenuFocus(SConnection *c, HWND hWnd)
+{
+    s_hPopupMenuFocus = hWnd;
+    xcb_set_input_focus(c->connection, XCB_INPUT_FOCUS_POINTER_ROOT, xcbFromHwnd(hWnd), XCB_CURRENT_TIME);
+    c->flush();
+}
+
+static void releasePopupMenuFocus(SConnection *c, HWND hWnd)
+{
+    if (s_hPopupMenuFocus != hWnd)
+        return;
+    s_hPopupMenuFocus = 0;
+    /* 焦点已经不在菜单上了：用户点了别的窗口，焦点是被对方拿走的，窗口
+     * 管理器也已经安排好，这时再「还原」等于把焦点抢回一个没人要的窗口，
+     * 用户刚点中的窗口反而丢掉键盘输入。 */
+    if (queryInputFocus(c->connection) != xcbFromHwnd(hWnd))
+    {
+        s_popupMenuPrevFocus = XCB_NONE;
+        return;
+    }
+    /* 只把焦点还回一个还在屏幕上的窗口，原窗口已经关掉就交给 X 的默认策略。 */
+    xcb_window_t target = XCB_NONE;
+    if (s_popupMenuPrevFocus != XCB_NONE)
+    {
+        xcb_get_window_attributes_reply_t *attrs = xcb_get_window_attributes_reply(
+            c->connection, xcb_get_window_attributes(c->connection, s_popupMenuPrevFocus), nullptr);
+        if (attrs)
+        {
+            if (attrs->map_state == XCB_MAP_STATE_VIEWABLE)
+                target = s_popupMenuPrevFocus;
+            free(attrs);
+        }
+    }
+    s_popupMenuPrevFocus = XCB_NONE;
+    xcb_set_input_focus(c->connection, XCB_INPUT_FOCUS_POINTER_ROOT, target, XCB_CURRENT_TIME);
+    c->flush();
+}
+
 static void setMotifWindowFlags(SConnection *c, HWND hWnd, DWORD dwStyle, DWORD dwExStyle __attribute__((unused)))
 {
     MotifWmHints mwmhints;
@@ -1396,15 +1517,22 @@ static void setMotifWindowFlags(SConnection *c, HWND hWnd, DWORD dwStyle, DWORD 
     if (dwStyle & WS_CAPTION)
     {
         mwmhints.flags |= MWM_HINTS_DECORATIONS;
+        /* functions 必须和 decorations 一致：GNOME/Mutter 由 hints 的 functions 算出
+         * _NET_WM_ALLOWED_ACTIONS，再据此决定标题栏上画哪几个按钮。只报 MOVE|CLOSE 时
+         * 即使 decorations 里带了 MINIMIZE/MAXIMIZE，标题栏上也不会出现最小化/最大化
+         * 按钮（实测 allowed actions 里没有 MINIMIZE/MAXIMIZE）。关闭恒有：只有
+         * WS_CAPTION 的对话框（MessageBox）也要有退出入口，与 Wayland 后端一致。 */
         mwmhints.functions = MWM_FUNC_CLOSE | MWM_FUNC_MOVE;
         mwmhints.decorations |= MWM_DECOR_TITLE;
         if (dwStyle & WS_MINIMIZEBOX)
         {
             mwmhints.decorations |= MWM_DECOR_MINIMIZE;
+            mwmhints.functions |= MWM_FUNC_MINIMIZE;
         }
         if (dwStyle & WS_MAXIMIZEBOX)
         {
             mwmhints.decorations |= MWM_DECOR_MAXIMIZE;
+            mwmhints.functions |= MWM_FUNC_MAXIMIZE;
         }
         if (dwStyle & WS_SYSMENU)
         {
@@ -1413,9 +1541,43 @@ static void setMotifWindowFlags(SConnection *c, HWND hWnd, DWORD dwStyle, DWORD 
         if (dwStyle & WS_SIZEBOX)
         {
             mwmhints.decorations |= MWM_DECOR_RESIZEH;
+            mwmhints.functions |= MWM_FUNC_RESIZE;
         }
     }
     setMotifWmHints(c, hWnd, mwmhints);
+}
+
+/* 拖原生标题栏的边框改尺寸是 WM 自己发 ConfigureRequest、服务器直接改窗口几何，
+ * 不经过窗口过程，SOUI 在 WM_GETMINMAXINFO 里给的 ptMinTrackSize 根本走不到这里：
+ * X11 上能把窗口拖得比 XML 的 minsize 小。
+ * 把同一份下限报成 WM_NORMAL_HINTS 的 PMinSize，WM 在自己的 resize 逻辑里就会用它
+ * 卡住；最小尺寸是 X 客户区尺寸，和我们的窗口（无边框客户区）口径一致。
+ * 只报下限不报上限：SOUI 上报的 ptMaxTrackSize 是「最大化之后的窗口大小」，报成
+ * PMaxSize 会让 WM 认为窗口最大只能到工作区而拒绝最大化/全屏。 */
+static void setMinSizeHints(SConnection *c, HWND hWnd, _Window *wndObj)
+{
+    MINMAXINFO mmi = {};
+    if (0 != SendMessage(hWnd, WM_GETMINMAXINFO, 0, (LPARAM)&mmi))
+        return; // 没人处理：不是宿主窗口，或者 XML 里没写 minsize
+    if (mmi.ptMinTrackSize.x <= 0 || mmi.ptMinTrackSize.y <= 0)
+        return;
+
+    wndObj->plat.minWidth = mmi.ptMinTrackSize.x;
+    wndObj->plat.minHeight = mmi.ptMinTrackSize.y;
+
+    xcb_size_hints_t hints = {};
+    xcb_size_hints_set_min_size(&hints, mmi.ptMinTrackSize.x, mmi.ptMinTrackSize.y);
+    xcb_set_wm_normal_hints(c->connection, xcbFromHwnd(hWnd), &hints);
+}
+
+/* WM_NORMAL_HINTS 是**整个**属性，每次写都是 REPLACE：谁写都得分到 PMinSize，
+ * 否则后写的一次（移动时报位置、改尺寸时报大小）就把最小尺寸抹掉了。 */
+static void addMinSizeHint(HWND hWnd, xcb_size_hints_t *hints)
+{
+    WndObj wndObj = WndMgr::fromHwnd(hWnd);
+    if (!wndObj || wndObj->plat.minWidth <= 0 || wndObj->plat.minHeight <= 0)
+        return;
+    xcb_size_hints_set_min_size(hints, wndObj->plat.minWidth, wndObj->plat.minHeight);
 }
 
 HWND SConnection::_QueryActiveWindow()
@@ -1448,7 +1610,7 @@ HWND SConnection::OnWindowCreate(_Window *pWnd, CREATESTRUCT *cs, int depth)
     const uint32_t values[] = {
         XCB_NONE,                                    // XCB_CW_BACK_PIXMAP
         0,                                           // XCB_CW_BORDER_PIXEL
-        (cs->dwExStyle & WS_EX_TOOLWINDOW) ? 1u : 0, // XCB_CW_OVERRIDE_REDIRECT
+        isOverrideRedirectStyle(cs->dwExStyle) ? 1u : 0, // XCB_CW_OVERRIDE_REDIRECT
         0,                                           // XCB_CW_SAVE_UNDER
         evt_mask,                                    // XCB_CW_EVENT_MASK
         cmap                                         // XCB_CW_COLORMAP
@@ -1499,7 +1661,7 @@ HWND SConnection::OnWindowCreate(_Window *pWnd, CREATESTRUCT *cs, int depth)
     pi->bDelayPaint=false;
     pi->tsPaint = -1;
     pWnd->pPrivData = pi;
-    xcb_flush(connection);
+    flush();
     return hWnd;
 }
 
@@ -1527,21 +1689,52 @@ void SConnection::OnWindowDestroy(HWND hWnd, _Window *wnd)
         m_mapFocus.erase(m_hWndActive);
         m_hWndActive = 0;
     }
+    if (m_hWndPendingFocus == hWnd)
+        m_hWndPendingFocus = 0;
 
     if (wnd->hIMC)
     {
         ImmDestroyContext(wnd->hIMC);
         wnd->hIMC = nullptr;
     }
+
+    /* 窗口画布是后备 pixmap 上的 cairo 表面。按 ~_Window 的顺序先拆 DC 和位图
+     * （cairo 表面销毁时才释放它在这块 pixmap 上的 Picture），再释放 pixmap；
+     * 反过来 cairo 会对着已经释放的绘制对象发请求。 */
+    if (wnd->hdc)
+    {
+        DeleteDC(wnd->hdc);
+        wnd->hdc = nullptr;
+    }
+    if (wnd->bmp)
+    {
+        DeleteObject(wnd->bmp);
+        wnd->bmp = nullptr;
+    }
+
     m_wndCursor.erase(hWnd);
+    /* 弹出菜单被销毁（而不是隐藏）时也要把借来的焦点还回去。 */
+    releasePopupMenuFocus(this, hWnd);
     xcb_destroy_window(connection, xcbFromHwnd(hWnd));
     if (wnd->plat.cmap)
     {
         xcb_free_colormap(connection, wnd->plat.cmap);
         wnd->plat.cmap = 0;
     }
+    WndBackingStore &backing = wnd->plat.backing;
+    if (backing.gc != XCB_NONE)
+    {
+        xcb_free_gc(connection, backing.gc);
+        backing.gc = XCB_NONE;
+    }
+    if (backing.pixmap != XCB_NONE)
+    {
+        xcb_free_pixmap(connection, backing.pixmap);
+        backing.pixmap = XCB_NONE;
+    }
+    backing.width = backing.height = backing.depth = 0;
 
-    xcb_flush(connection);
+    flush();
 }
 
 void SConnection::SetWindowVisible(HWND hWnd, _Window *wndObj, BOOL bVisible, int nCmdShow)
@@ -1551,11 +1744,23 @@ void SConnection::SetWindowVisible(HWND hWnd, _Window *wndObj, BOOL bVisible, in
         if (wndObj->dwStyle & WS_VISIBLE)
             return; // already visible.
         RECT rc= wndObj->rc;
-        BOOL bActive = nCmdShow != SW_SHOWNOACTIVATE && nCmdShow != SW_SHOWNA;
+        /* 菜单窗要拿键盘焦点，那是「点到菜单外」的原生信号来源，所以不能
+         * 按 SW_SHOWNOACTIVATE 声明成不接受输入。 */
+        BOOL bMenu = ::IsMenu(hWnd);
+        BOOL bTakeMenuFocus = shouldTakeMenuFocus(hWnd);
+        BOOL bActive = bMenu || (nCmdShow != SW_SHOWNOACTIVATE && nCmdShow != SW_SHOWNA);
         xcb_icccm_wm_hints_t hints = {};
         xcb_icccm_wm_hints_set_input(&hints, bActive);
         xcb_icccm_set_wm_hints(connection, xcbFromHwnd(hWnd), &hints);
 
+        if (bTakeMenuFocus)
+        {
+            rememberPopupMenuFocus(this);
+        }
+        /* 最小尺寸要在 map 之前报给 WM：拖原生边框时它按这份 hints 卡住。
+         * 窗口尺寸定稿（InitFromXml）之后才会走到 ShowWindow，此时取到的下限是准的。 */
+        if (!(wndObj->dwStyle & WS_CHILD))
+            setMinSizeHints(this, hWnd, wndObj);
         xcb_map_window(connection, xcbFromHwnd(hWnd));
         wndObj->dwStyle |= WS_VISIBLE;
         InvalidateRect(hWnd, nullptr, TRUE);
@@ -1569,9 +1774,18 @@ void SConnection::SetWindowVisible(HWND hWnd, _Window *wndObj, BOOL bVisible, in
             //to avoid the position might been changed by linux window manage, reset window pos again.
             SetWindowPos(hWnd,rc.left,rc.top);
         }
+        if (bTakeMenuFocus)
+        {
+            /* 必须 map 之后才拿焦点：XSetInputFocus 要求窗口已经可见，而
+             * override-redirect 窗口没有窗口管理器代劳。 */
+            takePopupMenuFocus(this, hWnd);
+        }
     }
     else
     {
+        /* 先还焦点再 unmap：unmap 会让 X 服务器按 revert_to 把焦点改成
+         * PointerRoot，之后就没法判断「焦点是不是还在菜单上」了。 */
+        releasePopupMenuFocus(this, hWnd);
         xcb_unmap_window(connection, xcbFromHwnd(hWnd));
         wndObj->dwStyle &= ~WS_VISIBLE;
         if (!(wndObj->dwStyle & WS_CHILD))
@@ -1588,7 +1802,7 @@ void SConnection::SetWindowVisible(HWND hWnd, _Window *wndObj, BOOL bVisible, in
             xcb_send_event32(connection, false, event.event, XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT, event);
         }
     }
-    xcb_flush(connection);
+    flush();
 }
 
 void SConnection::SetParent(HWND hWnd, _Window *wndObj, HWND hParent)
@@ -1617,7 +1831,7 @@ void SConnection::SetParent(HWND hWnd, _Window *wndObj, HWND hParent)
         // hwnd for other process.
         xcb_reparent_window(connection, xcbFromHwnd(hWnd), hParent ? xcbFromHwnd(hParent) : screen->root, 0, 0);
     }
-    xcb_flush(connection);
+    flush();
 }
 
 void SConnection::SendExposeEvent(HWND hWnd, LPCRECT rc __attribute__((unused)),BOOL bForce)
@@ -1654,7 +1868,7 @@ void SConnection::SendExposeEvent(HWND hWnd, LPCRECT rc __attribute__((unused)),
     expose_event.width = 0;
     expose_event.height = 0;
     xcb_send_event32(connection, false, xcbFromHwnd(hWnd), XCB_EVENT_MASK_EXPOSURE, expose_event);
-    xcb_flush(connection);
+    flush();
 }
 
 void SConnection::SetWindowMsgTransparent(HWND hWnd, _Window *wndObj, BOOL bTransparent)
@@ -1986,7 +2200,7 @@ HWND SConnection::SetCapture(HWND hCapture)
     {
         m_hWndCapture = hCapture;
     }
-    xcb_flush(connection);
+    flush();
     return ret;
 }
 
@@ -1996,7 +2210,7 @@ BOOL SConnection::ReleaseCapture()
         return FALSE;
     m_hWndCapture = 0;
     xcb_ungrab_pointer(connection, XCB_CURRENT_TIME);
-    xcb_flush(connection);
+    flush();
     return TRUE;
 }
 
@@ -2218,8 +2432,21 @@ BOOL SConnection::SetActiveWindow(HWND hWnd){
             return FALSE;
     }
     HWND hFocus = hWnd ? hWnd : hwndFromXcb(screen->root);
+    /* 顶层窗口的 map 请求会被窗口管理器接管（substructure redirect）：xcb_map_window
+     * 返回时窗口往往还没真正映射，此时 XSetInputFocus 会得到 BadMatch。先查一次
+     * map_state，未可见就把激活记下来，等 MapNotify 到了再补一次。 */
+    xcb_get_window_attributes_reply_t *attrs = xcb_get_window_attributes_reply(
+        connection, xcb_get_window_attributes(connection, xcbFromHwnd(hFocus)), nullptr);
+    BOOL bViewable = attrs && attrs->map_state == XCB_MAP_STATE_VIEWABLE;
+    free(attrs);
+    if (!bViewable)
+    {
+        m_hWndPendingFocus = hWnd;
+        return TRUE;
+    }
+    m_hWndPendingFocus = 0;
     xcb_set_input_focus(connection, XCB_INPUT_FOCUS_POINTER_ROOT, xcbFromHwnd(hFocus), XCB_CURRENT_TIME);
-    xcb_flush(connection);
+    flush();
     if (_QueryActiveWindow() == hWnd)
         OnActiveChange(hWnd);
     return TRUE;
@@ -2244,6 +2471,7 @@ void SConnection::SetWindowPos(HWND hWnd, int x, int y) const
     memset(&hints, 0, sizeof(hints));
     xcb_size_hints_set_position(&hints, true, x, y);
     xcb_size_hints_set_win_gravity(&hints, XCB_GRAVITY_STATIC);
+    addMinSizeHint(hWnd, &hints);
     xcb_set_wm_normal_hints(connection, xcbFromHwnd(hWnd), &hints);
 }
 
@@ -2259,6 +2487,7 @@ void SConnection::SetWindowSize(HWND hWnd, int cx, int cy) const
     xcb_size_hints_t hints;
     memset(&hints, 0, sizeof(hints));
     xcb_size_hints_set_size(&hints, true, cx, cy);
+    addMinSizeHint(hWnd, &hints);
     xcb_set_wm_normal_hints(connection, xcbFromHwnd(hWnd), &hints);
 }
 
@@ -2268,7 +2497,7 @@ BOOL SConnection::MoveWindow(HWND hWnd, int x, int y, int cx, int cy) const
         return FALSE;
     SetWindowPos(hWnd, x, y);
     SetWindowSize(hWnd, cx, cy);
-    xcb_flush(connection);
+    flush();
     return TRUE;
 }
 
@@ -2416,7 +2645,7 @@ BOOL SConnection::BringWindowToTop(HWND hWnd)
         return FALSE;
     uint32_t values[] = { XCB_STACK_MODE_ABOVE };
     xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_STACK_MODE, values);
-    xcb_flush(connection);
+    flush();
     return TRUE;
 }
 
@@ -2428,7 +2657,7 @@ BOOL SConnection::SetWindowOpacity(HWND hWnd, BYTE byAlpha)
         xcb_delete_property(connection, xcbFromHwnd(hWnd), atoms._NET_WM_WINDOW_OPACITY);
     else
         xcb_change_property(connection, XCB_PROP_MODE_REPLACE, xcbFromHwnd(hWnd), atoms._NET_WM_WINDOW_OPACITY, XCB_ATOM_CARDINAL, 32, 1, &opacity);
-    xcb_flush(connection);
+    flush();
     return TRUE;
 }
 
@@ -2742,7 +2971,9 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         pMsg->hwnd = m_hFocus?m_hFocus:m_hWndActive;
 
         UINT vk = m_keyboard->onKeyEvent(false, e2->detail, e2->state, e2->time);
-        pMsg->message = vk < VK_NUMLOCK ? WM_KEYUP : WM_SYSKEYUP;
+        // 与 KEY_PRESS 保持同一判定：VK_OEM_* 标点键不是系统键，
+        // 松开时也必须是 WM_KEYUP（否则热键控件收不到 OnKeyUp）。
+        pMsg->message = (vk < VK_NUMLOCK || (vk >= VK_OEM_1 && vk <= VK_OEM_8)) ? WM_KEYUP : WM_SYSKEYUP;
         pMsg->wParam = vk;
         BYTE scanCode = (BYTE)e2->detail;
         pMsg->lParam = scanCode << 16;
@@ -2802,13 +3033,21 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         }
         else if (e2->atom == atoms._NET_WM_STATE || e2->atom == atoms.WM_STATE)
         {
+            /* 窗口管理器在 withdraw 一个窗口时会先删掉 WM_STATE / _NET_WM_STATE，
+             * 再（由我们）销毁窗口。这两步之间事件已经进了队列，等我们处理时窗口
+             * 可能已经不在了，此时再查属性就是发给已销毁窗口的请求，X 回 BadWindow。
+             * 只处理仍在 WndMgr 里的窗口：本进程的窗口才会被选中 PROPERTY_CHANGE，
+             * 不在表里就说明它已经销毁了。 */
+            HWND hNotify = hwndFromXcb(e2->window);
+            if (!WndMgr::fromHwnd(hNotify))
+                break;
             uint32_t newState = -1;
-            BOOL isIconic = this->IsIconic(hwndFromXcb(e2->window));
+            BOOL isIconic = this->IsIconic(hNotify);
             if(isIconic){
                 newState = SIZE_MINIMIZED;
             }else
             {
-                uint32_t state = netWmStates(hwndFromXcb(e2->window));
+                uint32_t state = netWmStates(hNotify);
                 if ((state & (NetWmStateMaximizedHorz | NetWmStateMaximizedVert)) == (NetWmStateMaximizedHorz | NetWmStateMaximizedVert))
                 {
                     newState = SIZE_MAXIMIZED;
@@ -2821,7 +3060,7 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
             if (newState != (uint32_t)-1)
             {
                 pMsg = new Msg;
-                pMsg->hwnd = hwndFromXcb(e2->window);
+                pMsg->hwnd = hNotify;
                 pMsg->message = UM_STATE;
                 pMsg->wParam = newState;
 //                SLOG_STMI() << "window state changed, hWnd=" << e2->window << ", new state=" << newState;
@@ -3157,10 +3396,10 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         std::unique_lock<CountMutex> lock(m_mutex4Msg);
         for (auto it = m_msgQueue.begin(); it != m_msgQueue.end(); it++)
         {
-            if ((*it)->message == WM_MOUSEMOVE && (*it)->hwnd == hwndFromXcb(e2->event) && (*it)->wParam == wp)
+            if ((*it)->message == WM_MOUSEMOVE && (*it)->hwnd == hWnd && (*it)->wParam == wp)
             {
                 POINT ptPrev={GET_X_LPARAM((*it)->lParam), GET_Y_LPARAM((*it)->lParam)};
-                int16_t diff = abs(ptPrev.x - pt.x) + abs(ptPrev.y - pt.x);
+                int16_t diff = abs(ptPrev.x - pt.x) + abs(ptPrev.y - pt.y);
                 if (diff <= kMinPosDiff)
                 {
                     delete *it;
@@ -3190,8 +3429,19 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
     case XCB_MAP_NOTIFY:
     {
         xcb_map_notify_event_t *e2 = (xcb_map_notify_event_t *)event;
+        HWND hMapped = hwndFromXcb(e2->event);
+        if (m_hWndPendingFocus && m_hWndPendingFocus == hMapped)
+        {
+            /* 之前请求激活时窗口还没真正映射（map 请求被窗口管理器接管），
+             * 现在它可见了，把当时跳过的设焦点补上。 */
+            m_hWndPendingFocus = 0;
+            xcb_set_input_focus(connection, XCB_INPUT_FOCUS_POINTER_ROOT, xcbFromHwnd(hMapped), XCB_CURRENT_TIME);
+            flush();
+            if (_QueryActiveWindow() == hMapped)
+                OnActiveChange(hMapped);
+        }
         pMsg = new Msg;
-        pMsg->hwnd = hwndFromXcb(e2->event);
+        pMsg->hwnd = hMapped;
         pMsg->message = UM_MAPNOTIFY;
         pMsg->wParam = 1;
         break;
@@ -3477,7 +3727,7 @@ BOOL SConnection::OnSetWindowText(HWND hWnd, _Window *wndObj, LPCSTR lpszString)
 {
     wndObj->title = lpszString ? lpszString : "";
     xcb_change_property(connection, XCB_PROP_MODE_REPLACE, xcbFromHwnd(hWnd), atoms.WM_NAME, atoms.UTF8_STRING, 8, wndObj->title.length(), wndObj->title.c_str());
-    xcb_flush(connection);
+    flush();
     updateWmclass(hWnd,wndObj);
     return TRUE;
 }
@@ -3857,12 +4107,79 @@ HWND SConnection::OnGetAncestor(HWND hwnd, UINT gaFlags)
     }
 }
 
+/* ===========================================================================
+ * 窗口后备存储（server-side backing store）
+ *
+ * 问题：X11 上「一帧」是几十到几百条 X 请求。画布直接绑在窗口可绘制对象上时，
+ * X 服务端按顺序一条条执行，合成器（XWayland + Mutter）在两条请求之间采样窗口
+ * 像素，就能拿到「已经 ClearRect、还没铺背景」的中间态 —— 屏幕上表现为拖动滚动
+ * 条/滑块时闪过的黑块。一次 xcb_flush 只保证请求「发出去了」，并不能让服务端把
+ * 它们当成一个原子单元。
+ *
+ * 解法：帧先画进窗口自己的一块 X pixmap（WndPlatformData::backing，见
+ * wndplatform.h），帧结束时用一条 xcb_copy_area 把脏矩形搬到窗口。于是可见窗口
+ * 每帧只被改写一次（一次请求 = 一次 damage），合成器看到的要么是上一帧、要么
+ * 是这一帧。pixmap 由 X 服务端持有（窗口像素本来就在那儿），客户端内存零增长，
+ * 也不需要客户端拷贝 —— 与 shostwnd 里那种客户端离屏 RT + 每帧 BitBlt 的方案
+ * 完全不同，且只存在于 X11 后端。
+ *
+ * 与 Qt 的 qxcbbackingstore（XcbPixmap 模式）同一思路。
+ * =========================================================================== */
+
+// visual 的深度。建 pixmap 时必须与窗口一致，否则 CopyArea 会 BadMatch。
+static int _depthOfVisual(xcb_screen_t *screen, xcb_visualid_t vid)
+{
+    xcb_depth_iterator_t dit = xcb_screen_allowed_depths_iterator(screen);
+    for (; dit.rem; xcb_depth_next(&dit))
+    {
+        xcb_visualtype_iterator_t vit = xcb_depth_visuals_iterator(dit.data);
+        for (; vit.rem; xcb_visualtype_next(&vit))
+        {
+            if (vit.data->visual_id == vid)
+                return dit.data->depth;
+        }
+    }
+    return screen->root_depth;
+}
+
 cairo_surface_t *SConnection::CreateWindowSurface(HWND hWnd, int cx, int cy)
 {
     WndObj wndObj = WndMgr::fromHwnd(hWnd);
     if (!wndObj)
         return NULL;
-    cairo_surface_t *surf = cairo_xcb_surface_create(connection, xcbFromHwnd(hWnd), xcb_aux_find_visual_by_id(screen, wndObj->plat.visualId), std::max(cx, 1), std::max(cy, 1));
+    const xcb_window_t win = xcbFromHwnd(hWnd);
+    xcb_visualtype_t *visual = xcb_aux_find_visual_by_id(screen, wndObj->plat.visualId);
+    const int wid = std::max(cx, 1);
+    const int hei = std::max(cy, 1);
+
+    // 后备画布跟着窗口走：字段在 WndPlatformData 里，由 OnWindowDestroy 释放。
+    WndBackingStore &bs = wndObj->plat.backing;
+    bs.width = wid;
+    bs.height = hei;
+    bs.depth = _depthOfVisual(screen, wndObj->plat.visualId);
+    bs.pixmap = xcb_generate_id(connection);
+    xcb_create_pixmap(connection, bs.depth, bs.pixmap, win, wid, hei);
+    // GC 的深度取自建它时的可绘制对象。这里建在窗口上（深度与 pixmap 一致），
+    // ResizeSurface 换 pixmap 时就不必重建 GC。
+    bs.gc = xcb_generate_id(connection);
+    xcb_create_gc(connection, bs.gc, win, 0, NULL);
+
+    cairo_surface_t *surf = cairo_xcb_surface_create(connection, bs.pixmap, visual, wid, hei);
+    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS)
+    {
+        // 建不出 pixmap 表面（极少见：服务端拒绝 pixmap、内存不足等）就退回
+        // 「直接画窗口」的老路：行为与以前一致，只是没有单次提交保证。
+        if (surf)
+            cairo_surface_destroy(surf);
+        xcb_free_gc(connection, bs.gc);
+        xcb_free_pixmap(connection, bs.pixmap);
+        bs.gc = XCB_NONE;
+        bs.pixmap = XCB_NONE;
+        bs.width = bs.height = bs.depth = 0;
+        SLOG_STMI() << "backing store unavailable, drawing straight into the window";
+        surf = cairo_xcb_surface_create(connection, win, visual, wid, hei);
+    }
+
     if (m_cairoDevice == nullptr && surf && cairo_surface_status(surf) == CAIRO_STATUS_SUCCESS)
     {
         // Keep our own reference so we can finish the device at teardown.
@@ -3875,9 +4192,42 @@ cairo_surface_t *SConnection::CreateWindowSurface(HWND hWnd, int cx, int cy)
     return surf;
 }
 
-cairo_surface_t * SConnection::ResizeSurface(cairo_surface_t *surface, HWND hWnd __attribute__((unused)), int cx, int cy)
+cairo_surface_t *SConnection::ResizeSurface(cairo_surface_t *surface, HWND hWnd, int cx, int cy)
 {
-    cairo_xcb_surface_set_size(surface, std::max(cx, 1), std::max(cy, 1));
+    const int wid = std::max(cx, 1);
+    const int hei = std::max(cy, 1);
+    WndObj wndObj = WndMgr::fromHwnd(hWnd);
+    if (!surface || !wndObj)
+        return surface;
+    WndBackingStore &bs = wndObj->plat.backing;
+    if (!bs.valid())
+    {
+        cairo_xcb_surface_set_size(surface, wid, hei);
+        return surface;
+    }
+    if (wid == bs.width && hei == bs.height)
+        return surface;
+
+    // 换一块新尺寸的 pixmap，并把旧内容的重叠部分搬过去：缩放时窗口里没有被
+    // 重画的区域因此保持原样，不会闪一下黑。
+    const int cw = std::min(wid, bs.width);
+    const int ch = std::min(hei, bs.height);
+    // set_drawable 会丢弃尚未发出的绘制，先把挂起的绘制落到旧 pixmap 上，
+    // 这样下面的 CopyArea 搬到的就是最新内容。
+    cairo_surface_flush(surface);
+
+    xcb_pixmap_t oldPixmap = bs.pixmap;
+    xcb_pixmap_t newPixmap = xcb_generate_id(connection);
+    xcb_create_pixmap(connection, bs.depth, newPixmap, xcbFromHwnd(hWnd), wid, hei);
+    if (cw > 0 && ch > 0)
+        xcb_copy_area(connection, oldPixmap, newPixmap, bs.gc, 0, 0, 0, 0, cw, ch);
+
+    cairo_xcb_surface_set_drawable(surface, newPixmap, wid, hei);
+    bs.pixmap = newPixmap;
+    bs.width = wid;
+    bs.height = hei;
+    xcb_free_pixmap(connection, oldPixmap);
+    flush();
     return surface;
 }
 
@@ -3894,7 +4244,7 @@ static void _ChangeNetWmState(SConnection *conn, xcb_window_t wnd, bool bSet, xc
     event.data.data32[2] = two;
     event.data.data32[3] = event.data.data32[4] = 0;
     xcb_send_event32(conn->connection, false, conn->screen->root, XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT, event);
-    xcb_flush(conn->connection);
+    conn->flush();
 }
 
 static void _SendSysCommand(SConnection *conn, xcb_window_t wnd, uint32_t cmd)
@@ -3907,7 +4257,7 @@ static void _SendSysCommand(SConnection *conn, xcb_window_t wnd, uint32_t cmd)
     event.type = conn->atoms.WM_CHANGE_STATE;
     event.data.data32[0] = cmd;
     xcb_send_event32(conn->connection, false, conn->screen->root, XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT, event);
-    xcb_flush(conn->connection);
+    conn->flush();
 }
 
 static void _SendSysRestore(SConnection *conn, xcb_window_t wnd)
@@ -3942,7 +4292,7 @@ static void _SendSysRestore(SConnection *conn, xcb_window_t wnd)
         event.data.data32[1] = XCB_CURRENT_TIME;
         xcb_send_event32(conn->connection, false, conn->screen->root, XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT, event);
     }
-    xcb_flush(conn->connection);
+    conn->flush();
 }
 
 
@@ -4000,7 +4350,7 @@ void SConnection::UpdateWindowIcon(HWND hWnd, _Window * wndObj)
             {
                 xcb_delete_property(connection, xcbFromHwnd(hWnd), atoms._NET_WM_ICON);
             }
-            xcb_flush(connection);
+            flush();
         }
     }
     
@@ -4062,31 +4412,63 @@ void SConnection::UpdateWindowIcon(HWND hWnd, _Window * wndObj)
 
     void SConnection::SetZOrder(HWND hWnd, _Window * wndObj, HWND hwndInsertAfter)
     {
-        if (hwndInsertAfter == HWND_TOPMOST || hwndInsertAfter == HWND_TOP)
-            {
-                if (hwndInsertAfter == HWND_TOPMOST)
-                {
-                    uint32_t val[] = { XCB_STACK_MODE_ABOVE };
-                    xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_STACK_MODE, val);
-                    wndObj->dwExStyle |= WS_EX_TOPMOST;
-                }
-                else
-                {
-                    uint32_t val[] = { XCB_STACK_MODE_TOP_IF };
-                    xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_STACK_MODE, val);
-                    wndObj->dwExStyle &= ~WS_EX_TOPMOST;
-                }
-            }
-            else
-            {
-                uint32_t val[] = { (uint32_t)xcbFromHwnd(hwndInsertAfter), XCB_STACK_MODE_ABOVE };
-                xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_SIBLING | XCB_CONFIG_WINDOW_STACK_MODE, val);
-                wndObj->dwExStyle &= ~WS_EX_TOPMOST;
-            }
-            xcb_flush(wndObj->mConnection->connection);
+        /* HWND_TOP / HWND_BOTTOM / HWND_TOPMOST / HWND_NOTOPMOST 是伪句柄，不是
+         * X 窗口 id。以前只识别前两个，HWND_NOTOPMOST(-2) 会掉进「按兄弟窗口
+         * 重排」的分支，把 0xfffffffe 当窗口发给 X，得到 BadWindow。
+         * 四种伪句柄都按 Win32 语义映射到 STACK_MODE。 */
+        if (hwndInsertAfter == HWND_TOPMOST)
+        {
+            uint32_t val[] = { XCB_STACK_MODE_ABOVE };
+            xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_STACK_MODE, val);
+            wndObj->dwExStyle |= WS_EX_TOPMOST;
+        }
+        else if (hwndInsertAfter == HWND_TOP)
+        {
+            uint32_t val[] = { XCB_STACK_MODE_TOP_IF };
+            xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_STACK_MODE, val);
+            wndObj->dwExStyle &= ~WS_EX_TOPMOST;
+        }
+        else if (hwndInsertAfter == HWND_BOTTOM)
+        {
+            uint32_t val[] = { XCB_STACK_MODE_BELOW };
+            xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_STACK_MODE, val);
+            wndObj->dwExStyle &= ~WS_EX_TOPMOST;
+        }
+        else if (hwndInsertAfter == HWND_NOTOPMOST)
+        {
+            /* 「在所有非置顶窗口之上」：清掉置顶标记，再抬到普通窗口层面即可。 */
+            uint32_t val[] = { XCB_STACK_MODE_ABOVE };
+            xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_STACK_MODE, val);
+            wndObj->dwExStyle &= ~WS_EX_TOPMOST;
+        }
+        else if (hwndInsertAfter && WndMgr::fromHwnd(hwndInsertAfter))
+        {
+            uint32_t val[] = { (uint32_t)xcbFromHwnd(hwndInsertAfter), XCB_STACK_MODE_ABOVE };
+            xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_SIBLING | XCB_CONFIG_WINDOW_STACK_MODE, val);
+            wndObj->dwExStyle &= ~WS_EX_TOPMOST;
+        }
+        else
+        {
+            /* 兄弟窗口不归我们管（已经销毁或来自别的进程）：退化成置顶到同级
+             * 窗口之上，语义接近，且不会把无效 id 发给 X。 */
+            uint32_t val[] = { XCB_STACK_MODE_ABOVE };
+            xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_STACK_MODE, val);
+            wndObj->dwExStyle &= ~WS_EX_TOPMOST;
+        }
+        wndObj->mConnection->flush();
     }
 
-    void SConnection::OnStyleChanged(HWND hWnd __attribute__((unused)),_Window * wndObj __attribute__((unused)),DWORD oldStyle __attribute__((unused)),DWORD newStyle __attribute__((unused))){
+    void SConnection::OnStyleChanged(HWND hWnd,_Window * wndObj,DWORD oldStyle,DWORD newStyle){
+        /* 顶层窗口的边框/标题栏按钮是 WM 按 _MOTIF_WM_HINTS 画的，而样式常常不是
+         * 创建时就定稿：SOUI 在 InitFromXml 里按 resizable / appWnd 追加
+         * WS_MINIMIZEBOX / WS_MAXIMIZEBOX / WS_SYSMENU / WS_THICKFRAME。只在
+         * OnWindowCreate 里报一次的话，标题栏永远停在创建时那几位——最小化/最大化
+         * 按钮不出现，_NET_WM_ALLOWED_ACTIONS 里也没有对应动作。 */
+        if (newStyle & WS_CHILD)
+            return;
+        const DWORD kDecorMask = WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_SIZEBOX;
+        if ((oldStyle & kDecorMask) != (newStyle & kDecorMask))
+            setMotifWindowFlags(this, hWnd, newStyle, wndObj->dwExStyle);
     }
 
     void SConnection::OnExStyleChanged(HWND hWnd,_Window * wndObj,DWORD oldStyle,DWORD newStyle){
@@ -4100,10 +4482,10 @@ void SConnection::UpdateWindowIcon(HWND hWnd, _Window * wndObj)
         {
             SetZOrder(hWnd, wndObj, HWND_NOTOPMOST); 
         }
-        if((oldStyle & WS_EX_TOOLWINDOW) != (newStyle & WS_EX_TOOLWINDOW))
+        if (isOverrideRedirectStyle(oldStyle) != isOverrideRedirectStyle(newStyle))
         {
             const uint32_t mask = XCB_CW_OVERRIDE_REDIRECT;
-            uint32_t values[] = {(newStyle & WS_EX_TOOLWINDOW) ? 1u : 0};
+            uint32_t values[] = { isOverrideRedirectStyle(newStyle) ? 1u : 0};
             xcb_change_window_attributes(connection, xcbFromHwnd(hWnd), mask, values);
         }
         if ((oldStyle & WS_EX_NOACTIVATE) != (newStyle & WS_EX_NOACTIVATE))
@@ -4112,7 +4494,7 @@ void SConnection::UpdateWindowIcon(HWND hWnd, _Window * wndObj)
             xcb_icccm_wm_hints_set_input(&hints, (newStyle & WS_EX_NOACTIVATE) == 0);
             xcb_icccm_set_wm_hints(connection, xcbFromHwnd(hWnd), &hints);
         }
-        xcb_flush(connection);
+        flush();
     }
 
     void SConnection::SendClientMessage(HWND hWnd, uint32_t type, uint32_t *data, int len)
@@ -4129,7 +4511,7 @@ void SConnection::UpdateWindowIcon(HWND hWnd, _Window * wndObj)
         // Send the client message event
         xcb_send_event32(connection, 0, wnd, XCB_EVENT_MASK_NO_EVENT, client_msg_event);
         // Flush the request to the X server
-        xcb_flush(connection);
+        flush();
     }
 
 
@@ -4654,7 +5036,47 @@ void SConnection::updateWindow(HWND hWnd, const RECT &rc __attribute__((unused))
     SendMessageA(hWnd, WM_PAINT, 0, 0);
 }
 
-void SConnection::commitCanvas(HWND hWnd __attribute__((unused)), const RECT &rc __attribute__((unused))){
+void SConnection::flush() const {
+    //SLOG_STMW()<<"tagpaint, flush";
+    xcb_flush(connection);
+}
+
+void SConnection::commitCanvas(HWND hWnd, const RECT &rc)
+{
+    //SLOG_STMW()<<"tagpaint, commitCanvas, rc="<<rc<<" hwnd="<<hWnd;
+    WndObj wndObj = WndMgr::fromHwnd(hWnd);
+    if (!wndObj || !wndObj->bmp || !wndObj->plat.backing.valid())
+    {
+        // 没有后备画布（建表面失败，退回直接画窗口）：保持老行为，只把请求推出去。
+        flush();
+        return;
+    }
+    WndBackingStore &bs = wndObj->plat.backing;
+
+    // 把 cairo 挂起的绘制落到 pixmap 上：deferred_clear 和 fallback image 都要在
+    // 拷贝之前完成，否则窗口拿到的是「上一帧 + 还没落地的清除」。
+    cairo_surface_t *surface = (cairo_surface_t *)GetGdiObjPtr(wndObj->bmp);
+    if (surface)
+        cairo_surface_flush(surface);
+
+
+    RECT rcCopy = rc;
+    if (wndObj->dwStyle & WS_BORDER)
+        OffsetRect(&rcCopy, GetSystemMetrics(SM_CXEDGE), GetSystemMetrics(SM_CYEDGE));
+
+    RECT rcAll = { 0, 0, bs.width, bs.height };
+    RECT rcDst;
+    if (!IntersectRect(&rcDst, &rcCopy, &rcAll))
+        rcDst = { 0, 0, 0, 0 }; // 整帧都在窗口外：不用拷贝
+
+    if (!IsRectEmpty(&rcDst))
+    {
+        // 一帧一条请求：窗口像素只在这一刻被改写一次，合成器看不到中间态。
+        xcb_copy_area(connection, bs.pixmap, xcbFromHwnd(hWnd), bs.gc,
+                      rcDst.left, rcDst.top,        // src
+                      rcDst.left, rcDst.top,        // dst（pixmap 与窗口 1:1）
+                      rcDst.right - rcDst.left, rcDst.bottom - rcDst.top);
+    }
     flush();
 }
 
@@ -4714,7 +5136,7 @@ int SConnection::ShowCursor(BOOL bShow){
         if (m_cursorCount > 0) {
             // Show cursor - restore cursor visibility
             xcb_xfixes_show_cursor(connection, screen->root);
-            xcb_flush(connection);
+            flush();
         }
     } else {
         m_cursorCount--;
@@ -4722,7 +5144,7 @@ int SConnection::ShowCursor(BOOL bShow){
             m_cursorCount = 0;
             // Hide cursor using XFixes
             xcb_xfixes_hide_cursor(connection, screen->root);
-            xcb_flush(connection);
+            flush();
         }
     }
     return m_cursorCount;

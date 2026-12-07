@@ -98,6 +98,7 @@ struct HDC__
     CGAffineTransform *worldMtx;  // 使用指针避免需要完整类型定义
     CGPathRef recordedPath;   // BeginPath/EndPath/PathToRegion 等路径记录
     FLOAT miterLimit;               // SetMiterLimit/GetMiterLimit. CGContext doesn't persist across re-creation; keep in HDC.
+    HRGN hClipRgn;/* 当前裁剪区的精确形状，存当前逻辑坐标 */
 #else
     cairo_t *cairo;
     cairo_matrix_t mtx;
@@ -112,6 +113,13 @@ struct HDC__
     UINT    uGetFlags;
     int bkMode;
     int nSave;
+    /* Outstanding GetDC/ReleaseDC pairs.  GetDCEx() increments and ReleaseDC()
+     * decrements; only when the count drops to zero does the last ReleaseDC
+     * present the canvas.  This is deliberately NOT part of DCState: SaveDC /
+     * RestoreDC are also used for state-only clipping stacks inside drawing,
+     * and restoring the count there would cancel the GetDC/ReleaseDC pairing
+     * and let an intermediate release present a half-painted frame. */
+    int nDeferCommit;
     UINT textAlign;
     int rop2;
     int polyFillMode;

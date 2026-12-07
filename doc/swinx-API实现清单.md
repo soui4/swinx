@@ -18,20 +18,20 @@
 
 | 分级 | 数量 |
 |---|---|
-| 实现 | 1001 |
+| 实现 | 1006 |
 | 简单实现 | 92 |
 | 部分实现 | 14 |
 | 空实现 / 语义桩 | 41 |
 | 未提供（仅声明） | 2 |
-| **合计（有定义）** | **1148** |
+| **合计（有定义）** | **1153** |
 
 ## 3. 模块分布
 
 | 模块 | 实现 | 简单实现 | 部分实现 | 空实现 |
 |---|---|---|---|---|
-| 窗口、消息与用户界面（USER32 等价） | 198 | 8 | 0 | 6 |
-| 图形设备接口（GDI32 等价） | 168 | 31 | 2 | 6 |
-| 系统、文件、进程与线程（KERNEL32 等价） | 301 | 18 | 7 | 2 |
+| 窗口、消息与用户界面（USER32 等价） | 200 | 8 | 0 | 6 |
+| 图形设备接口（GDI32 等价） | 169 | 31 | 2 | 6 |
+| 系统、文件、进程与线程（KERNEL32 等价） | 303 | 18 | 7 | 2 |
 | COM / OLE（OLE32·OLEAUT32 等价） | 56 | 8 | 0 | 4 |
 | 通用控件、Shell 与公共对话框（COMCTL32·SHELL32·SHLWAPI 等价） | 81 | 18 | 4 | 2 |
 | 多媒体、资源及其它（WINMM·杂项） | 197 | 9 | 1 | 21 |
@@ -115,6 +115,7 @@
 | `GetMenuItemID` | 实现 | src/cmnctl32/menu.cpp |  |
 | `GetMenuItemInfoA` | 实现 | src/cmnctl32/menu.cpp |  |
 | `GetMenuItemInfoW` | 实现 | src/cmnctl32/menu.cpp |  |
+| `GetMenuItemRect` | 实现 | src/cmnctl32/menu.cpp |  |
 | `GetMenuStringA` | 实现 | src/cmnctl32/menu.cpp |  |
 | `GetMenuStringW` | 实现 | src/cmnctl32/menu.cpp |  |
 | `GetMessagePos` | 实现 | src/wnd.cpp |  |
@@ -159,6 +160,7 @@
 | `IsChild` | 实现 | src/wnd.cpp |  |
 | `IsIconic` | 实现 | src/wnd.cpp |  |
 | `IsMenu` | 实现 | src/cmnctl32/menu.cpp |  |
+| `IsMenuTracking` | 实现 | src/cmnctl32/menu.cpp |  |
 | `IsWindow` | 实现 | src/wnd.cpp |  |
 | `IsWindowEnabled` | 实现 | src/wnd.cpp |  |
 | `IsWindowVisible` | 实现 | src/wnd.cpp |  |
@@ -318,9 +320,9 @@
 | `DestroyIcon` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
 | `DrawBitmap9Patch` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
 | `DrawBitmapEx` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
-| `DrawEdge` | 实现 | src/gdi/canvas2d/gdi.cpp 等 2 处 |  |
+| `DrawEdge` | 实现 | src/uitools.cpp |  |
 | `DrawFocusRect` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
-| `DrawFrameControl` | 实现 | src/gdi/canvas2d/gdi.cpp 等 2 处 |  |
+| `DrawFrameControl` | 实现 | src/uitools.cpp |  |
 | `DrawIcon` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
 | `DrawIconEx` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
 | `DrawTextA` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
@@ -432,7 +434,8 @@
 | `TextOutW` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
 | `TransparentBlt` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
 | `UpdateDIBPixmap` | 实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
-| `UpdateLayeredWindow` | 实现 | src/gdi/canvas2d/gdi.cpp（另有 1 个平台分支） |  |
+| `UpdateLayeredWindow` | 实现 | src/layeredwindow.cpp（另有 1 个平台分支） | 把源位图按逐像素 alpha 合成进窗口画布（单份实现在 src/layeredwindow.cpp，cairo / CoreGraphics / Canvas2D 三个后端共用，因为它只依赖 BitBlt / AlphaBlend 等 GDI 公开面）。只支持 ULW_ALPHA，ULW_COLORKEY / ULW_OPAQUE 显式返回 FALSE；目标画布带 alpha（合成器环境的 ARGB 窗口）时保留源图 alpha 交给合成器，24 位窗口没有透明度可表达，按 Win32 观感把颜色预乘到黑底。freertos 端口在 sysapi.cpp 里是同名空桩（恒 FALSE） |
+| `UpdateLayeredWindowIndirect` | 实现 | src/layeredwindow.cpp（另有 1 个平台分支） | 同 UpdateLayeredWindow，额外支持 prcDirty 只重画失效区、以及 pptDst/psize 移动缩放窗口（仅在真正变化时调用 SetWindowPos） |
 | `DeleteDC` | 简单实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
 | `EndPath` | 简单实现 | src/gdi/apple/gdi.cpp 等 3 处 |  |
 | `GdiFlush` | 简单实现 | src/gdi/apple/gdi.cpp 等 3 处 | 恒返回 TRUE：cairo/xcb 与 CoreGraphics 的绘制都是同步下发，没有待冲刷的 GDI 队列。WebKit 只把它当成功标志用 |
@@ -737,6 +740,7 @@
 | `StrToIntExA` | 实现 | src/platform/*/sysapi.cpp |  |
 | `StrToIntExW` | 实现 | src/platform/*/sysapi.cpp |  |
 | `SuspendThread` | 实现 | src/platform/*/sysapi.cpp 等 2 处 |  |
+| `SystemParametersInfoA` | 实现 | src/platform/*/sysapi.cpp 等 2 处 |  |
 | `SystemParametersInfoW` | 实现 | src/platform/*/sysapi.cpp 等 2 处 |  |
 | `TlsAlloc` | 实现 | src/platform/*/sysapi.cpp |  |
 | `TlsFree` | 实现 | src/platform/*/sysapi.cpp |  |
@@ -754,6 +758,7 @@
 | `VirtualFree` | 实现 | src/platform/*/sysapi.cpp |  |
 | `VirtualProtect` | 实现 | src/platform/*/sysapi.cpp |  |
 | `VirtualQuery` | 实现 | src/platform/*/sysapi.cpp |  |
+| `VkKeyScanA` | 实现 | src/platform/*/msgpump.cpp |  |
 | `WaitForMultipleObjects` | 实现 | src/platform/*/sysobjs.cpp 等 2 处 |  |
 | `WaitForSingleObject` | 实现 | src/platform/*/sysobjs.cpp 等 2 处 |  |
 | `WaitForSingleObjectEx` | 实现 | src/platform/*/sysobjs.cpp |  |
@@ -795,7 +800,7 @@
 | `LCMapStringW` | 简单实现 | src/winnsl.cpp |  |
 | `QueryPerformanceFrequency` | 简单实现 | src/platform/*/perfclock.cpp |  |
 | `SetLastError` | 简单实现 | src/platform/*/sysapi.cpp | 以线程局部 errno 模拟 last-error，错误码语义与 Win32 不完全一致 |
-| `SystemParametersInfoA` | 简单实现 | src/platform/*/sysapi.cpp 等 2 处 |  |
+| `VkKeyScanW` | 简单实现 | src/platform/*/msgpump.cpp |  |
 | `_mkgmtime` | 简单实现 | src/platform/*/sysapi.cpp 等 2 处 |  |
 | `set_error` | 简单实现 | src/platform/*/sysapi.cpp |  |
 | `FindFirstChangeNotificationA` | 部分实现 | src/platform/*/sysapi.cpp | Linux 用 inotify、macOS 用 kqueue 真实监控目录；既无 inotify 也无 kqueue 的平台（wasm —— Emscripten 的 musl 没有 <sys/inotify.h>，也没有事件队列）恒返回 INVALID_HANDLE_VALUE 并 SetLastError(ERROR_CALL_NOT_IMPLEMENTED) |
@@ -1047,10 +1052,10 @@
 | `GetClassInfoExA` | 实现 | src/class.cpp |  |
 | `GetClassInfoExW` | 实现 | src/class.cpp |  |
 | `GetClassInfoW` | 实现 | src/class.cpp |  |
-| `GetFileVersionInfoA` | 实现 | src/platform/*/version.cpp |  |
-| `GetFileVersionInfoSizeA` | 实现 | src/platform/*/version.cpp |  |
-| `GetFileVersionInfoSizeW` | 实现 | src/platform/*/version.cpp |  |
-| `GetFileVersionInfoW` | 实现 | src/platform/*/version.cpp |  |
+| `GetFileVersionInfoA` | 实现 | src/platform/*/version.cpp | 来源同 GetFileVersionInfoSizeA；dwHandle 是保留参数被忽略，dwLen 小于资源长度时按 Win32 惯例截断复制 |
+| `GetFileVersionInfoSizeA` | 实现 | src/platform/*/version.cpp | POSIX 上版本资源有两个来源：目标是 PE 文件时解析镜像里的资源段；目标不是 PE（本进程的 ELF/Mach-O，或已加载的共享库）时，windres 已把 .rc 编译成 COFF 数据链进映像，改由资源系统取 RT_VERSION。只认主程序与已加载模块，不会为了读版本去加载/卸载映像；两者都没有就返回 0 |
+| `GetFileVersionInfoSizeW` | 实现 | src/platform/*/version.cpp | 同 GetFileVersionInfoSizeA |
+| `GetFileVersionInfoW` | 实现 | src/platform/*/version.cpp | 同 GetFileVersionInfoA |
 | `GetNameInfoA` | 实现 | src/platform/*/winsock2.cpp |  |
 | `GetNameInfoW` | 实现 | src/platform/*/winsock2.cpp |  |
 | `GetRoleTextA` | 实现 | src/oleacc.cpp |  |
@@ -1116,8 +1121,8 @@
 | `SwapBuffers` | 实现 | src/platform/*/wgl.cpp |  |
 | `UnregisterClassA` | 实现 | src/class.cpp |  |
 | `UnregisterClassW` | 实现 | src/class.cpp |  |
-| `VerQueryValueA` | 实现 | src/platform/*/version.cpp |  |
-| `VerQueryValueW` | 实现 | src/platform/*/version.cpp |  |
+| `VerQueryValueA` | 实现 | src/platform/*/version.cpp | 文本值转成 UTF-8 返回，长度是字节数（含结尾 0）；二进制值仍指向调用方的块。文本缓冲是 thread_local，有效期到本线程下一次 VerQueryValue |
+| `VerQueryValueW` | 实现 | src/platform/*/version.cpp | 文本值从资源里的 UTF-16 解码到本地 WCHAR（POSIX 上 4 字节）后返回，长度是字符数（含结尾 0），与 Win32 的字节口径不同；文本缓冲是 thread_local，有效期到本线程下一次 VerQueryValue，调用方要立即拷走 |
 | `WSAAccept` | 实现 | src/platform/*/winsock2.cpp |  |
 | `WSAAddressToStringA` | 实现 | src/platform/*/winsock2.cpp |  |
 | `WSAAddressToStringW` | 实现 | src/platform/*/winsock2.cpp |  |

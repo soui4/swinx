@@ -538,6 +538,10 @@ SHORT SConnection::GetAsyncKeyState(int vk)
     return GetKeyState(vk);
 }
 
+// 定义见本文件 TranslateMessage 附近；MapVirtualKey 需要复用它把标点类 VK
+// 转成显示字符。
+static WORD vkToChar(UINT vk, bool bShift, bool bCapsLock);
+
 UINT SConnection::MapVirtualKey(UINT uCode, UINT uMapType) const
 {
     switch (uMapType)
@@ -549,11 +553,15 @@ UINT SConnection::MapVirtualKey(UINT uCode, UINT uMapType) const
     case MAPVK_VSC_TO_VK_EX:
         return uCode;
     case MAPVK_VK_TO_CHAR:
-        if (uCode >= 'A' && uCode <= 'Z')
-            return uCode;
-        if (uCode >= '0' && uCode <= '9')
-            return uCode;
-        return 0;
+    {
+        // 不含修饰键时的 Unshifted 字符。SOUI 的 SAccelerator::GetKeyName
+        // 依赖它显示标点类快捷键（'=' ';' 等），只处理字母/数字会让热键
+        // 控件文本为空、高度塌成边框。Win32 对字母返回大写。
+        WORD ch = vkToChar(uCode, false, false);
+        if (ch >= 'a' && ch <= 'z')
+            ch = (WORD)(ch - ('a' - 'A'));
+        return ch;
+    }
     default:
         return 0;
     }

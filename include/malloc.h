@@ -53,7 +53,15 @@ extern "C"
     {
         if (alignment == 0 || (alignment & (alignment - 1)) != 0)
             return NULL;
+#if defined(__APPLE__)
+        /* macOS 没有 memalign，等价接口是 posix_memalign。 */
+        void *ptr = NULL;
+        if (posix_memalign(&ptr, alignment, size) != 0)
+            return NULL;
+        return ptr;
+#else
         return memalign(alignment, size);
+#endif
     }
 
     static inline void _aligned_free(void *ptr)

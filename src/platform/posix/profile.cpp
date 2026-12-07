@@ -1083,9 +1083,22 @@ INT WINAPI GetPrivateProfileStringA(LPCSTR section, LPCSTR entry, LPCSTR def_val
     {
         wchar_t *buffer_tmp = new wchar_t[len];
         INT ret = GetPrivateProfileStringW(section_tmp.c_str(), entry_tmp.c_str(), defval_tmp.c_str(), buffer_tmp, len, filname_tmp.c_str());
-        if (ret)
+        if (len)
         {
-            ret = WideCharToMultiByte(CP_UTF8, 0, buffer_tmp, ret, buffer, len, NULL, NULL);
+            if (ret > 0)
+            {
+                int nBytes = WideCharToMultiByte(CP_UTF8, 0, buffer_tmp, ret, buffer, len - 1, NULL, NULL);
+                if (nBytes < 0)
+                    nBytes = 0;
+                buffer[nBytes] = 0;
+                ret = nBytes;
+            }
+            else
+            {
+                /* 空结果同样要写回调用者缓冲区，否则调用者会保留上一次的内容 */
+                buffer[0] = 0;
+                ret = 0;
+            }
         }
         delete[] buffer_tmp;
         return ret;

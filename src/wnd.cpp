@@ -29,11 +29,9 @@
 #include "wndclip.h"
 #define kLogTag "wnd"
 
-// In this port ReleaseDC() has one extra responsibility beyond Win32: the
-// outermost GetDC/ReleaseDC pair commits the window's offscreen canvas to the
-// framebuffer.  A few framework-internal DC uses only prepare state (clip,
-// erase background) and must NOT present an intermediate canvas.  They call
-// this variant with bCommit = FALSE.
+// Same as ReleaseDC(), but with bCommit = FALSE the pair is balanced and the
+// DC state is restored without presenting the canvas.  Used by the WM_PAINT
+// erase phase, which runs before the new frame has been drawn.
 static int ReleaseDCInternal(HWND hWnd, HDC hdc, BOOL bCommit);
 
 using namespace swinx;
@@ -643,6 +641,25 @@ BOOL ClientToScreen(HWND hWnd, LPPOINT ppt)
     }
     return TRUE;
 }
+
+#ifdef SWINX_USE_WAYLAND
+/* WM_NCHITTEST 按 Win32 语义收屏幕坐标，而 Wayland 指针事件给的是 surface
+ * 局部坐标。ClientToScreen() 的规则是"局部坐标 + wndObj->rc 原点"，SOUI 的
+ * SNcPainter::OnNcHitTest 正是拿这个口径的 client/window 矩形去比命中点。
+ * CSD 内容窗的 rc 原点是应用坐标（居中后非 0），不换算会让整个上半客户区
+ * 落进标题栏矩形 → HTCAPTION → 点击被当成 xdg_toplevel_move 吞掉（demo2）。
+ * 装饰窗自己的 toplevel rc 已归一到 (0,0)，加 0 没有副作用。 */
+static POINT wlHitTestPoint(_Window *wnd, POINT pt)
+{
+    if (wnd)
+    {
+        pt.x += wnd->rc.left;
+        pt.y += wnd->rc.top;
+    }
+    return pt;
+}
+#endif
+
 BOOL ScreenToClient(HWND hWnd, LPPOINT ppt)
 {
     WndObj wndObj = WndMgr::fromHwnd(hWnd);
@@ -1114,6 +1131,9 @@ static LRESULT CallWindowProcPriv(WNDPROC proc, HWND hWnd, UINT msg, WPARAM wp, 
             POINT ptHit;
             if (wndObj->mConnection->GetCursorPos(&ptHit))
             {
+#ifdef SWINX_USE_WAYLAND
+                ptHit = wlHitTestPoint(wndObj.data(), ptHit);
+#endif
                 UINT hitCode = (UINT)CallWindowObjProc(wndObj, proc, hWnd, WM_NCHITTEST, 0, MAKELPARAM(ptHit.x, ptHit.y));
                 wndObj->htCode = (int)hitCode;
                 if (CallWindowObjProc(wndObj, proc, hWnd, WM_SETCURSOR, (WPARAM)hWnd, hitCode) == 0)
@@ -1158,7 +1178,12 @@ static LRESULT CallWindowProcPriv(WNDPROC proc, HWND hWnd, UINT msg, WPARAM wp, 
         {
             POINT pt;
             wndObj->mConnection->GetCursorPos(&pt);
-            int htCode = CallWindowObjProc(wndObj, proc, hWnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+#ifdef SWINX_USE_WAYLAND
+            POINT ptHit = wlHitTestPoint(wndObj.data(), pt);
+#else
+            POINT ptHit = pt;
+#endif
+            int htCode = CallWindowObjProc(wndObj, proc, hWnd, WM_NCHITTEST, 0, MAKELPARAM(ptHit.x, ptHit.y));
 #if defined(__APPLE__)
             DWORD dwStyle = GetWindowLong(hWnd, GWL_STYLE);
             if ((dwStyle & WS_DLGFRAME) && (dwStyle & WS_THICKFRAME))
@@ -1303,13 +1328,10 @@ static LRESULT CallWindowProcPriv(WNDPROC proc, HWND hWnd, UINT msg, WPARAM wp, 
             CallWindowObjProc(wndObj, proc, hWnd, WM_ERASEBKGND, (WPARAM)hdc, 0);
             wndObj->invalid.bErase = FALSE;
         }
-        // State-only release: this block runs BEFORE the window procedure gets
-        // WM_PAINT, so BeginPaint/OnPrint have not drawn a single pixel of the
-        // new frame yet.  A normal ReleaseDC() would commit the *previous*
-        // frame's canvas here (an extra ~2ms blit + a stale image on the panel),
-        // then EndPaint would commit the real frame -- two presents per frame.
-        // Keep the erase result on the offscreen canvas and let EndPaint do the
-        // one and only commit.
+        // This block runs before the window procedure sees WM_PAINT, so no new
+        // frame has been drawn yet.  Balance the GetDC pair, but do NOT present:
+        // a normal ReleaseDC() would commit the stale/empty canvas here and the
+        // user sees a black square before BeginPaint paints the real frame.
         ReleaseDCInternal(hWnd, hdc, FALSE);
         break;
     }
@@ -2479,7 +2501,11 @@ HDC BeginPaint(HWND hWnd, PAINTSTRUCT *ps)
     if (!wndObj)
         return 0;
     wndObj->AddRef();
-    ps->hdc = GetDC(hWnd);
+    //SLOG_STMW()<<"tagpaint, beginPaint hwnd="<<hWnd;
+    // BeginPaint/EndPaint is itself a GetDC/ReleaseDC pair.  Tag *this* GetDC
+    // as the one that defers commit; the matching ReleaseDC in EndPaint will
+    // restore the count and present the finished frame.
+    ps->hdc = GetDCEx(hWnd, nullptr, 0);
     // Win32: the DC returned by BeginPaint is clipped to the update region, so
     // a paint routine can draw unconditionally and GetClipBox()/rcPaint report
     // the dirty rect.  This port used to skip that step, which made
@@ -2502,8 +2528,14 @@ BOOL EndPaint(HWND hWnd, const PAINTSTRUCT *ps)
     WndObj wndObj = WndMgr::fromHwnd(hWnd);
     if (!wndObj)
         return FALSE;
+
     wndObj->Release();
-    return ReleaseDC(hWnd, ps->hdc);
+    // Pairs with BeginPaint's GetDC: RestoreDC() pops the deferring level, so
+    // nDeferCommit drops back to zero and this ReleaseDC performs the single
+    // commit of the frame.  No flag is poked from here.
+    BOOL ret = ReleaseDC(hWnd, ps->hdc);
+    //SLOG_STMW()<<"tagpaint, endPaint hwnd="<<hWnd;
+    return ret;
 }
 
 int GetUpdateRgn(HWND hWnd,                          // handle to window
@@ -3390,7 +3422,13 @@ LRESULT DefWindowProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
     case UM_SHOWWINDOW:
     {
         int nCmdShow = (int)wp;
-        BOOL bVisible = IsWindowVisible(hWnd);
+        /* 用 SWinx 自己维护的 WS_VISIBLE 逻辑位判断，而不是 IsWindowVisible 查到的
+         * 系统状态：macOS 上 orderOut 是异步的，刚 ShowWindow(SW_HIDE) 之后
+         * NSWindow 仍然报告 isVisible=YES，若据此判定"已经可见"就会把紧随其后的
+         * 显示请求整个丢掉。典型症状是提示框先清空内容隐藏、200ms 后按新内容弹出时
+         * 第一次必然不现身，要等第二次 ShowWindow 才出来。WS_VISIBLE 由
+         * SetWindowVisible 同步维护，不受异步影响。 */
+        BOOL bVisible = (wndObj->dwStyle & WS_VISIBLE) != 0;
         BOOL bNew = nCmdShow == SW_SHOW || nCmdShow == SW_SHOWNOACTIVATE || nCmdShow == SW_SHOWNORMAL || nCmdShow == SW_SHOWNA || nCmdShow == SW_MAXIMIZE || nCmdShow == SW_MINIMIZE || nCmdShow == SW_RESTORE;
         if (bVisible != bNew)
         {
@@ -3572,12 +3610,19 @@ HDC GetDCEx(HWND hWnd, HRGN hrgnClip, DWORD flags)
         else if (flags & DCX_INTERSECTRGN)
             ExtSelectClipRgn(hdc, hrgnClip, RGN_AND);
     }
+
+    ++hdc->nDeferCommit;
     return hdc;
 }
 
 HDC GetWindowDC(HWND hWnd)
 {
     return GetDCEx(hWnd, 0, DCX_WINDOW);
+}
+
+int ReleaseDC(HWND hWnd, HDC hdc)
+{
+    return ReleaseDCInternal(hWnd, hdc, TRUE);
 }
 
 static int ReleaseDCInternal(HWND hWnd, HDC hdc, BOOL bCommit)
@@ -3591,12 +3636,23 @@ static int ReleaseDCInternal(HWND hWnd, HDC hdc, BOOL bCommit)
     if (!wndObj)
         return 0;
     RestoreDC(hdc, -1);
-    // Still inside a nested GetDC/ReleaseDC pair: only the outermost one
-    // owns the canvas commit.
+    // Balance this GetDC/ReleaseDC pair.  This must happen even for nested
+    // pairs: SaveDC/RestoreDC above only tracks the clipping/state stack, while
+    // nDeferCommit tracks every outstanding GetDC.  Skipping the decrement for
+    // nested pairs leaves the count permanently positive and no frame is ever
+    // presented.  nDeferCommit is deliberately not part of DCState either, so
+    // RestoreDC() cannot undo this decrement.
+    if (--hdc->nDeferCommit > 0)
+        return 1;
+    // Still inside a nested GetDC/ReleaseDC state stack: only the outermost
+    // pair owns the canvas commit.
     if (hdc->nSave > 0)
         return 1;
     RECT rc;
-#ifdef __OHOS__
+#if defined(__APPLE__)
+    if (!hdc->cgCtxOwned)
+        return 1;
+#elif defined(__OHOS__)
     if (hdc->hasDirty)
     {
         rc = hdc->dirtyRect;
@@ -3610,19 +3666,16 @@ static int ReleaseDCInternal(HWND hWnd, HDC hdc, BOOL bCommit)
 #else
     GetClipBox(hdc, &rc);
 #endif
-    // Framework-internal state-only release (WM_PAINT erase phase).  All DC
-    // bookkeeping above is still undone, but the drawing stays on the offscreen
-    // canvas; EndPaint -> ReleaseDC() does the one and only present.
+    // State-only release (WM_PAINT erase phase): the pair has been balanced
+    // and the DC state restored, but nothing has been painted yet, so keep the
+    // drawing on the offscreen canvas.  The matching paint frame's release
+    // will be the one that presents.
     if (!bCommit)
         return 1;
     wndObj->mConnection->commitCanvas(hWnd, rc);
     return 1;
 }
 
-int ReleaseDC(HWND hWnd, HDC hdc)
-{
-    return ReleaseDCInternal(hWnd, hdc, TRUE);
-}
 
 int MapWindowPoints(HWND hWndFrom, HWND hWndTo, LPPOINT lpPoint, UINT nCount)
 {

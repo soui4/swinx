@@ -3454,7 +3454,7 @@ extern "C" int WINAPI SetPolyFillMode(HDC hdc, int mode) { if (!hdc) return 0; i
 extern "C" int WINAPI SetStretchBltMode(HDC hdc, int mode) { if (!hdc) return 0; hdc->stretchBltMode = mode; return mode; }
 extern "C" Antialias WINAPI SetAntialiasMode(HDC hdc, Antialias) { return ANTIALIAS_DEFAULT; }
 extern "C" Antialias WINAPI GetAntialiasMode(HDC) { return ANTIALIAS_DEFAULT; }
-extern "C" BOOL WINAPI DrawEdge(HDC hdc, LPRECT rc, UINT, UINT) { return Rectangle(hdc, rc->left, rc->top, rc->right, rc->bottom); }
+
 
 /* ---------- DIB / 位图创建 ---------- */
 /* 把 WxH 的 ARGB32 位图整幅写进 surface 的 canvas（1:1，putImageData）。
@@ -4975,7 +4975,7 @@ extern "C" HANDLE WINAPI AddFontMemResourceEx(PVOID, DWORD, PVOID, DWORD *) { re
 extern "C" BOOL WINAPI RemoveFontMemResourceEx(HANDLE) { return TRUE; }
 
 /* ---------- 其他未用接口（返回安全默认）---------- */
-extern "C" BOOL WINAPI UpdateLayeredWindow(HWND, HDC, POINT *, SIZE *, HDC, POINT *, COLORREF, BLENDFUNCTION *, DWORD) { return FALSE; }
-extern "C" BOOL WINAPI DrawFrameControl(HDC, LPRECT, UINT, UINT) { return FALSE; }
+/* UpdateLayeredWindow / UpdateLayeredWindowIndirect 由 src/layeredwindow.cpp
+ * 统一实现：它只依赖 GDI 公开接口，对 Canvas2D 后端同样成立。 */
 extern "C" int WINAPI GetLayout(HDC) { return 0; }
 extern "C" BOOL WINAPI SetLayout(HDC, int) { return TRUE; }
