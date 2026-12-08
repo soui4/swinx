@@ -2133,7 +2133,11 @@ int ExtSelectClipRgn(HDC hdc, HRGN hrgn, int mode)
     if (hdc->hClipRgn)
         CombineRgn(rgnNow, hdc->hClipRgn, NULL, RGN_COPY);
     else if (mode != RGN_COPY)       // 未设裁剪 = 全集，供 AND/DIFF/OR/XOR 求交
-        CombineRgn(rgnNow, appleSurfaceRgn(hdc), NULL, RGN_COPY);
+    {
+        HRGN rgnFull = appleSurfaceRgn(hdc);
+        CombineRgn(rgnNow, rgnFull, NULL, RGN_COPY);
+        DeleteObject(rgnFull);
+    }
 
     int ret;
     if (mode == RGN_COPY)
@@ -2141,7 +2145,11 @@ int ExtSelectClipRgn(HDC hdc, HRGN hrgn, int mode)
         if (hrgn)
             CombineRgn(rgnNow, hrgn, NULL, RGN_COPY);
         else
-            CombineRgn(rgnNow, appleSurfaceRgn(hdc), NULL, RGN_COPY); // NULL+COPY = 移除裁剪(全集)
+        {
+            HRGN rgnFull = appleSurfaceRgn(hdc);
+            CombineRgn(rgnNow, rgnFull, NULL, RGN_COPY); // NULL+COPY = 移除裁剪(全集)
+            DeleteObject(rgnFull);
+        }
         ret = hrgn ? RegionType(hrgn) : SIMPLEREGION;
     }
     else
