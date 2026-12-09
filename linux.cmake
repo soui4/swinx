@@ -62,6 +62,14 @@ if(SWINX_LINUX_BACKEND STREQUAL "x11")
     )
     set(SWINX_BACKEND_DEFS SWINX_USE_X11=1)
     set(SWINX_BACKEND_SYSTEM_LIBS xcb)
+    # Portal file dialogs that use the GTK/X11 backend draw their CSD shadow as
+    # an opaque black frame on 24-bit XWayland windows.  libxcb-shape lets the
+    # dialog helper clip that frame while keeping the rounded corners.
+    find_library(XCB_SHAPE_LIBRARY NAMES xcb-shape)
+    if(XCB_SHAPE_LIBRARY)
+        list(APPEND SWINX_BACKEND_SYSTEM_LIBS ${XCB_SHAPE_LIBRARY})
+        list(APPEND SWINX_BACKEND_DEFS SWINX_HAVE_XCB_SHAPE=1)
+    endif()
     set(SWINX_BACKEND_GENERATED_SRCS "")
 else()
     # ---- Wayland 后端（阶段 0）----

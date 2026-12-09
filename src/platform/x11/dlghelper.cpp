@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <algorithm>
 #include <memory> // Add this include for better memory management
 #include <sstream>
 #include <vector>
@@ -12,6 +13,10 @@
 #include <iostream>
 #include <fstream>
 #include <dbus/dbus.h>
+#ifdef SWINX_HAVE_XCB_SHAPE
+#include <xcb/xcb.h>
+#include <xcb/shape.h>
+#endif
 #include "SwinxUtils.h"
 #include <unistd.h>
 #include <sys/wait.h>
@@ -20,6 +25,239 @@
 
 
 using FilePatternList = std::vector<std::string>;
+
+#ifdef SWINX_HAVE_XCB_SHAPE
+// GTK paints a client-side-decoration shadow into the margins described by
+// _GTK_FRAME_EXTENTS.  When the portal dialog is an X11 window (which is what
+// an "x11:<id>" parent asks for), the window only has a 24-bit visual, so that
+// shadow is drawn as an opaque black rectangle instead of transparent pixels.
+// Clipping the dialog's bounding shape to its rounded content rectangle removes
+// the black margin while keeping the rounded corners.
+class PortalDialogShaper
+{
+public:
+    PortalDialogShaper()
+    {
+        conn_ = xcb_connect(nullptr, nullptr);
+        if (!conn_ || xcb_connection_has_error(conn_))
+        {
+            if (conn_)
+                xcb_disconnect(conn_);
+            conn_ = nullptr;
+            return;
+        }
+        xcb_screen_t *screen = xcb_setup_roots_iterator(xcb_get_setup(conn_)).data;
+        if (!screen)
+        {
+            xcb_disconnect(conn_);
+            conn_ = nullptr;
+            return;
+        }
+        root_ = screen->root;
+        atomFrameExtents_ = intern("_GTK_FRAME_EXTENTS");
+        atomOpaqueRegion_ = intern("_NET_WM_OPAQUE_REGION");
+    }
+
+    ~PortalDialogShaper()
+    {
+        if (conn_)
+            xcb_disconnect(conn_);
+    }
+
+    // Called from the portal wait loop; cheap when the dialog is unchanged.
+    void update(HWND parent)
+    {
+        if (!conn_ || !parent)
+            return;
+
+        xcb_window_t dialog = find_dialog(static_cast<xcb_window_t>(reinterpret_cast<uintptr_t>(parent)));
+        if (!dialog)
+            return;
+
+        xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(conn_, dialog);
+        xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(conn_, geom_cookie, nullptr);
+        if (!geom)
+            return;
+        const uint32_t w = geom->width;
+        const uint32_t h = geom->height;
+        free(geom);
+
+        uint32_t extents[4] = {0, 0, 0, 0};
+        if (!get_cardinals(dialog, atomFrameExtents_, extents, 4))
+            return;
+        if (w <= extents[0] + extents[1] || h <= extents[2] + extents[3])
+            return;
+
+        if (dialog == dialog_ && w == width_ && h == height_ &&
+            memcmp(extents, extents_, sizeof(extents)) == 0)
+            return;
+
+        apply(dialog, w, h, extents);
+
+        dialog_ = dialog;
+        width_ = w;
+        height_ = h;
+        memcpy(extents_, extents, sizeof(extents));
+    }
+
+private:
+    xcb_atom_t intern(const char *name)
+    {
+        xcb_intern_atom_cookie_t cookie =
+            xcb_intern_atom(conn_, 0, static_cast<uint16_t>(strlen(name)), name);
+        xcb_intern_atom_reply_t *reply = xcb_intern_atom_reply(conn_, cookie, nullptr);
+        xcb_atom_t atom = reply ? reply->atom : XCB_ATOM_NONE;
+        free(reply);
+        return atom;
+    }
+
+    bool get_cardinals(xcb_window_t win, xcb_atom_t atom, uint32_t *out, int count)
+    {
+        return get_values(win, atom, XCB_ATOM_CARDINAL, out, count);
+    }
+
+    bool get_values(xcb_window_t win, xcb_atom_t atom, xcb_atom_t type,
+                    uint32_t *out, int count)
+    {
+        if (!atom)
+            return false;
+        xcb_get_property_cookie_t cookie =
+            xcb_get_property(conn_, 0, win, atom, type, 0, 16);
+        xcb_get_property_reply_t *reply = xcb_get_property_reply(conn_, cookie, nullptr);
+        bool ok = reply && reply->format == 32 &&
+                  xcb_get_property_value_length(reply) >= count * 4;
+        if (ok)
+            memcpy(out, xcb_get_property_value(reply), count * 4);
+        free(reply);
+        return ok;
+    }
+
+    // The portal dialog is the viewable child transient for our owner that
+    // carries _GTK_FRAME_EXTENTS.  Other portal windows do not match both.
+    xcb_window_t find_dialog(xcb_window_t parent)
+    {
+        xcb_query_tree_cookie_t cookie = xcb_query_tree(conn_, root_);
+        xcb_query_tree_reply_t *tree = xcb_query_tree_reply(conn_, cookie, nullptr);
+        if (!tree)
+            return XCB_WINDOW_NONE;
+
+        xcb_window_t result = XCB_WINDOW_NONE;
+        xcb_window_t *children = xcb_query_tree_children(tree);
+        const int count = xcb_query_tree_children_length(tree);
+
+        for (int i = 0; i < count && result == XCB_WINDOW_NONE; ++i)
+        {
+            xcb_window_t win = children[i];
+            xcb_get_window_attributes_cookie_t attr_cookie = xcb_get_window_attributes(conn_, win);
+            xcb_get_window_attributes_reply_t *attr =
+                xcb_get_window_attributes_reply(conn_, attr_cookie, nullptr);
+            const bool viewable = attr && attr->map_state == XCB_MAP_STATE_VIEWABLE;
+            free(attr);
+            if (!viewable)
+                continue;
+
+            uint32_t transient = 0;
+            if (!get_values(win, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, &transient, 1) ||
+                transient != parent)
+                continue;
+
+            uint32_t extents[4];
+            if (get_cardinals(win, atomFrameExtents_, extents, 4))
+                result = win;
+        }
+
+        free(tree);
+        return result;
+    }
+
+    void apply(xcb_window_t win, uint32_t w, uint32_t h, const uint32_t extents[4])
+    {
+        const int left = static_cast<int>(extents[0]);
+        const int right = static_cast<int>(extents[1]);
+        const int top = static_cast<int>(extents[2]);
+        const int bottom = static_cast<int>(extents[3]);
+        const int content_w = static_cast<int>(w) - left - right;
+        const int content_h = static_cast<int>(h) - top - bottom;
+        if (content_w <= 0 || content_h <= 0)
+            return;
+
+        int radius = corner_radius(win, left, top);
+        if (radius * 2 >= content_w || radius * 2 >= content_h)
+            radius = 0;
+
+        std::vector<xcb_rectangle_t> rects;
+        rects.reserve(radius * 2 + 1);
+
+        auto add = [&rects](int x, int y, int rw, int rh) {
+            if (rw <= 0 || rh <= 0)
+                return;
+            xcb_rectangle_t r;
+            r.x = static_cast<int16_t>(x);
+            r.y = static_cast<int16_t>(y);
+            r.width = static_cast<uint16_t>(rw);
+            r.height = static_cast<uint16_t>(rh);
+            rects.push_back(r);
+        };
+
+        // Corner rows are one pixel high so the arc stays smooth; the middle
+        // of the dialog is a single rectangle.  Row k of the top corner and row
+        // k of the bottom corner (both counted from their own window edge) have
+        // the same inset, so the bottom corner is the mirror image of the top.
+        for (int k = 0; k < radius; ++k)
+        {
+            const double d = radius - k - 0.5;
+            const int inset = radius - static_cast<int>(sqrt(std::max(0.0, radius * radius - d * d)) + 0.5);
+            add(left + inset, top + k, content_w - 2 * inset, 1);
+            add(left + inset, top + content_h - 1 - k, content_w - 2 * inset, 1);
+        }
+        add(left, top + radius, content_w, content_h - 2 * radius);
+
+        if (rects.empty())
+            return;
+        xcb_shape_rectangles(conn_, XCB_SHAPE_SO_SET, XCB_SHAPE_SK_BOUNDING,
+                             0, win, 0, 0, rects.size(), rects.data());
+        xcb_flush(conn_);
+    }
+
+    // _NET_WM_OPAQUE_REGION is the content area minus the rounded corners, so
+    // its top band starts one corner radius to the right of the content edge.
+    int corner_radius(xcb_window_t win, int left, int top)
+    {
+        xcb_get_property_cookie_t cookie =
+            xcb_get_property(conn_, 0, win, atomOpaqueRegion_, XCB_ATOM_CARDINAL, 0, 64);
+        xcb_get_property_reply_t *reply = xcb_get_property_reply(conn_, cookie, nullptr);
+        int radius = 0;
+        if (reply && reply->format == 32)
+        {
+            const int count = xcb_get_property_value_length(reply) / 16;
+            const uint32_t *values = static_cast<const uint32_t *>(xcb_get_property_value(reply));
+            for (int i = 0; i < count; ++i)
+            {
+                const uint32_t x = values[i * 4 + 0];
+                const uint32_t y = values[i * 4 + 1];
+                const uint32_t rh = values[i * 4 + 3];
+                if (static_cast<int>(y) == top && rh > 0 && rh < 64 &&
+                    static_cast<int>(x) > left && static_cast<int>(x) - left < 64)
+                {
+                    radius = static_cast<int>(x) - left;
+                    break;
+                }
+            }
+        }
+        free(reply);
+        return radius;
+    }
+
+    xcb_connection_t *conn_ = nullptr;
+    xcb_window_t root_ = XCB_WINDOW_NONE;
+    xcb_atom_t atomFrameExtents_ = XCB_ATOM_NONE;
+    xcb_atom_t atomOpaqueRegion_ = XCB_ATOM_NONE;
+    xcb_window_t dialog_ = XCB_WINDOW_NONE;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    uint32_t extents_[4] = {0, 0, 0, 0};
+};
+#endif // SWINX_HAVE_XCB_SHAPE
 
 // Dialog result structure to distinguish between failure and user cancellation
 struct DialogResult {
@@ -717,7 +955,10 @@ private:
         DBusMessageIter iter, dict_iter;
         dbus_message_iter_init_append(msg, &iter);
 
-        // Parent window handle
+        // Parent window handle.  Passing it keeps the dialog transient for our
+        // window, so the compositor keeps it above the owner on Wayland too.
+        // The GTK/X11 CSD shadow that this backend produces is removed by
+        // PortalDialogShaper while the portal request is pending.
         std::string parent_handle_str = get_parent_window_handle();
         const char* parent_handle = parent_handle_str.c_str();
         dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &parent_handle);
@@ -732,6 +973,11 @@ private:
         // Add handle_token for request tracking
         const char* request_token_ptr = request_token;
         add_dict_entry(&dict_iter, "handle_token", DBUS_TYPE_STRING, &request_token_ptr);
+
+        // Without an X11 parent the dialog is not automatically transient for our
+        // window.  Ask the portal to make it modal so it still stays above the app.
+        dbus_bool_t modal_val = TRUE;
+        add_dict_entry(&dict_iter, "modal", DBUS_TYPE_BOOLEAN, &modal_val);
 
         if (allow_multiple && !save_dialog) {
             dbus_bool_t multiple_val = allow_multiple ? TRUE : FALSE;
@@ -818,7 +1064,16 @@ private:
         std::vector<std::string> result;
         bool response_received = false;
 
+#ifdef SWINX_HAVE_XCB_SHAPE
+        // The portal dialog appears a little after the request is sent; trim
+        // its black CSD shadow as soon as it is mapped and after any resize.
+        PortalDialogShaper shaper;
+#endif
+
         while (elapsed_ms < timeout_ms && !response_received) {
+#ifdef SWINX_HAVE_XCB_SHAPE
+            shaper.update(m_parent_window);
+#endif
             // Check for incoming messages
             dbus_connection_read_write_dispatch(connection, poll_interval_ms);
 

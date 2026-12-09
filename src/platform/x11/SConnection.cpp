@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <sstream>
 #include <string>
+#include <vector>
 #include <math.h>
 #include <linux/input.h>
 #include <sys/ioctl.h>
@@ -2845,18 +2846,52 @@ uint32_t SConnection::netWmStates(HWND hWnd)
     return result;
 }
 
+// WM_CLASS 的两个字段在 X11 里是 STRING（Latin-1），mutter/GNOME Shell 会按
+// LATIN1 -> UTF-8 转换后作为窗口所属应用的名字（包括任务栏悬浮提示）。
+// 窗口标题是 UTF-8，直接塞进 WM_CLASS 会变成 “娣﹨..” 之类的乱码。
+// 这里只放 ASCII 的程序名：既符合 ICCCM，也让 GNOME 能通过 .desktop 的
+// StartupWMClass 匹配到应用并拿到真正的中文应用名；标题继续放在
+// UTF8_STRING 类型的 WM_NAME / _NET_WM_NAME 中。
+static void wmClassAsciiName(const char *src, char *dst, size_t dstSize,
+                             const char *fallback)
+{
+    size_t n = 0;
+    for (; src && *src && n + 1 < dstSize; ++src)
+    {
+        unsigned char c = static_cast<unsigned char>(*src);
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        dst[n++] = ok ? static_cast<char>(c) : '_';
+    }
+    dst[n] = '\0';
+    if (n == 0 && fallback && *fallback)
+    {
+        snprintf(dst, dstSize, "%s", fallback);
+    }
+}
+
 void SConnection::updateWmclass(HWND hWnd, _Window *pWnd)
 {
-    char szPath[MAX_PATH];
+    char szPath[MAX_PATH] = { 0 };
     GetModuleFileNameA(nullptr, szPath, MAX_PATH);
-    char *szName = strrchr(szPath, '/') + 1;
-    int nNameLen = strlen(szName);
-    int nLen = nNameLen + 1 + pWnd->title.length() + 1;
-    char *pszCls = new char[nLen];
-    strcpy(pszCls, szName);
-    strcpy(pszCls + nNameLen + 1, pWnd->title.c_str());
-    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, xcbFromHwnd(hWnd), atoms.WM_CLASS, XCB_ATOM_STRING, 8, nLen, pszCls);
-    delete[] pszCls;
+    const char *slash = strrchr(szPath, '/');
+    const char *szName = slash ? slash + 1 : szPath;
+
+    char szInstance[128] = { 0 };
+    char szClass[128] = { 0 };
+    wmClassAsciiName(szName, szInstance, sizeof(szInstance), "swinx");
+    // 同一个 ASCII 名字用于 instance 和 class：GNOME Shell 查找窗口对应的
+    // 应用时两者都会尝试，保持一致可以避免不同 WM 下行为不一致。
+    snprintf(szClass, sizeof(szClass), "%s", szInstance);
+
+    const int nInstanceLen = static_cast<int>(strlen(szInstance));
+    const int nClassLen = static_cast<int>(strlen(szClass));
+    const int nLen = nInstanceLen + 1 + nClassLen + 1;
+    std::vector<char> cls(nLen, '\0');
+    memcpy(cls.data(), szInstance, nInstanceLen);
+    memcpy(cls.data() + nInstanceLen + 1, szClass, nClassLen);
+    xcb_change_property(connection, XCB_PROP_MODE_REPLACE, xcbFromHwnd(hWnd),
+                        atoms.WM_CLASS, XCB_ATOM_STRING, 8, nLen, cls.data());
 
     xcb_change_property(connection, XCB_PROP_MODE_REPLACE, xcbFromHwnd(hWnd), atoms._NET_WM_NAME, atoms.UTF8_STRING, 8, pWnd->title.length(), pWnd->title.c_str());
     xcb_change_property(connection, XCB_PROP_MODE_REPLACE, xcbFromHwnd(hWnd), XCB_ATOM_WM_NAME, atoms.UTF8_STRING, 8, pWnd->title.length(), pWnd->title.c_str());

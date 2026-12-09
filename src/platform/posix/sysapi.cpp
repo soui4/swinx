@@ -1398,24 +1398,36 @@ BOOL WINAPI CreateProcessAsUserA(HANDLE hToken, LPCSTR lpApplicationName, LPSTR 
     // 依赖 NULL 终止符，缺失会越界扫描（典型结果 EFAULT，execve 失败）。
     args.push_back(nullptr);
 
-    // env 组成保持与原实现一致：DISPLAY/XAUTHORITY（非 RunAs）+ lpEnvironment
+    // Win32 语义：lpEnvironment==NULL 时子进程继承父进程的完整环境。
+    // 这里过去只传 DISPLAY/XAUTHORITY，导致从输入法菜单启动的工具进程拿不到
+    // DBUS_SESSION_BUS_ADDRESS / XDG_RUNTIME_DIR / XDG_CURRENT_DESKTOP 等变量；
+    // GNOME 文件选择门户因此无法连接，而同样的工具从终端启动时正常。
+    // RunAs 仍只显式注入 DISPLAY/XAUTHORITY：pkexec 出于安全会重置环境，
+    // 不能把父进程的完整环境带进提权进程。
     std::vector<std::string> envStore;
-    if ((UINT_PTR)hToken != Verb_RunAs)
+    if (!lpEnvironment && (UINT_PTR)hToken != Verb_RunAs)
     {
-        const char *szDisplay = getenv("DISPLAY");
-        const char *szAuth = getenv("XAUTHORITY");
-        if (szDisplay)
-            envStore.push_back(std::string("DISPLAY=") + szDisplay);
-        if (szAuth)
-            envStore.push_back(std::string("XAUTHORITY=") + szAuth);
+        for (char **env = environ; env && *env; ++env)
+            envStore.push_back(*env);
     }
     else
     {
-        // RunAs 走 pkexec："env DISPLAY=... XAUTHORITY=..." 作为参数注入
         const char *szDisplay = getenv("DISPLAY");
         const char *szAuth = getenv("XAUTHORITY");
-        envStore.push_back(std::string("DISPLAY=") + (szDisplay ? szDisplay : ""));
-        envStore.push_back(std::string("XAUTHORITY=") + (szAuth ? szAuth : ""));
+        if ((UINT_PTR)hToken != Verb_RunAs)
+        {
+            if (szDisplay)
+                envStore.push_back(std::string("DISPLAY=") + szDisplay);
+            if (szAuth)
+                envStore.push_back(std::string("XAUTHORITY=") + szAuth);
+        }
+        else
+        {
+            // RunAs 走 pkexec："env DISPLAY=... XAUTHORITY=..." 作为参数注入，
+            // 因此这两个变量必须保持在 envStore 最前面。
+            envStore.push_back(std::string("DISPLAY=") + (szDisplay ? szDisplay : ""));
+            envStore.push_back(std::string("XAUTHORITY=") + (szAuth ? szAuth : ""));
+        }
     }
     if (lpEnvironment)
     {
