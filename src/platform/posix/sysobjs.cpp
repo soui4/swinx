@@ -11,6 +11,10 @@
 #include <thread>
 #include <assert.h>
 #include <fcntl.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
 #include <semaphore.h>
 #include <uuid/uuid.h>
 #include <sys/mman.h>
@@ -187,6 +191,76 @@ static int android_ftruncate(int fd, off_t length)
 
 #endif //__ANDROID__
 
+/* ---------------------------------------------------------- 线程存活表
+ *
+ * 互斥量的 WAIT_ABANDONED 语义要求能回答"持有者线程还在不在"。POSIX 上没有
+ * 现成探针：pthread_kill 要一个 pthread_t，而 pthread_t 在线程 join 之后会被
+ * 复用，拿旧值去问会问到一个无关的活线程（于是"遗弃"永远检测不到）。这里给
+ * 每根线程挂一条永久记录，线程退出时由 pthread_key 的析构回调把 alive 置 false，
+ * 互斥量只存记录地址，判断退化为一次原子读。
+ *
+ * 两条刻意的取舍：
+ *   1. 记录只增不减（每线程一条，几十字节）——互斥量可能长期握着旧地址，删掉
+ *      就是 use-after-free；
+ *   2. 表本身用函数局部 static 且没有析构函数（leak-on-purpose）——线程退出可能
+ *      晚于静态析构，见 AGENTS.md §5。
+ */
+struct ThreadLiveness
+{
+    std::atomic<bool> alive;
+    // 所有记录串成一条链挂在 registry 上：线程退出后 pthread 的 TLS 不再指向
+    // 记录，如果没人引用它，valgrind 会把它算成 definitely lost。挂到全局链表
+    // 之后它是"still reachable"，与仓库里 leak-on-purpose 的其它单例同口径。
+    ThreadLiveness *next;
+    ThreadLiveness()
+        : alive(true)
+        , next(nullptr)
+    {
+    }
+};
+
+static void onThreadLivenessExit(void *p)
+{
+    // 线程正常返回/调用 pthread_exit 时执行；进程被 kill -9 则整进程消失，
+    // 跨进程那条路径由 kill(pid,0) 兜底。记录本身不释放（可能仍被互斥量引用）。
+    ((ThreadLiveness *)p)->alive.store(false);
+}
+
+struct ThreadLivenessRegistry
+{
+    pthread_key_t key;
+    std::mutex listLock;
+    ThreadLiveness *head;
+    ThreadLivenessRegistry()
+        : head(nullptr)
+    {
+        pthread_key_create(&key, onThreadLivenessExit);
+    }
+};
+
+static ThreadLivenessRegistry &threadLivenessRegistry()
+{
+    static ThreadLivenessRegistry s_registry;
+    return s_registry;
+}
+
+// 取当前线程的记录（首次调用时创建）。互斥量在"拿到所有权"的每条路径上都会
+// 调它一次，所以必须是快路径：pthread_getspecific 是一次 TLS 读。
+static ThreadLiveness *currentThreadLiveness()
+{
+    ThreadLivenessRegistry &registry = threadLivenessRegistry();
+    ThreadLiveness *rec = (ThreadLiveness *)pthread_getspecific(registry.key);
+    if (!rec)
+    {
+        rec = new ThreadLiveness();
+        pthread_setspecific(registry.key, rec);
+        std::lock_guard<std::mutex> lock(registry.listLock);
+        rec->next = registry.head;
+        registry.head = rec;
+    }
+    return rec;
+}
+
 enum
 {
     kKey_SharedMem = 0x00110207, // key for shared memory
@@ -197,11 +271,14 @@ enum
     kGlobal_Handle_Size = SWINX_HANDLE_TABLE_SIZE,
 };
 
-static const char *kFifoRoot = "/tmp";
 // 命名 IPC 资源（FIFO / 命名文件映射 / 全局句柄表共享内存）统一带构建期命名空间
 // （SWINX_IPC_NAMESPACE，定义见 sharedmem.h）：同一份构建的多个进程共享，不同
 // 构建（换机器、换目录、重新 configure）之间名字不同，互不命中。
+// local（进程内）句柄表不跨进程共享命名对象，信号通道改用匿名管道，不创建 FIFO。
+#if !SWINX_LOCAL_HANDLE_TABLE
+static const char *kFifoRoot = "/tmp";
 static const char *kFifoNameTemplate = "/tmp/" SWINX_IPC_NAMESPACE "-fifo.%d";
+#endif
 static const char *kFileMapNameTemplate = "/" SWINX_IPC_NAMESPACE "-filemap.%d";
 static const char *kGlobalShareMemName = "/" SWINX_IPC_NAMESPACE "-gtable";
 struct EventData
@@ -217,6 +294,18 @@ struct SemaphoreData
 struct MutexData
 {
     tid_t tid_owner;
+    // 递归获取计数（Windows 的 Mutex 语义）：2 表示同一线程 Wait 了两次，
+    // 必须 Release 两次才真正释放。bInitialOwner 创建时即 1。
+    LONG recursion;
+    // 遗弃检测（WAIT_ABANDONED）。tid_owner 只能回答"是谁"，回答不了"还在不在"，
+    // 所以另记两份信息：
+    //   pid_owner      持有者所在进程。与当前进程不同时用 kill(pid,0) 探活，
+    //                  这也是命名互斥量跨进程遗弃的唯一线索。
+    //   owner_liveness 持有线程在存活表里的记录地址（见 ThreadLiveness）。只有
+    //                  pid_owner == 当前进程时才可以解引用，别的进程里的地址在
+    //                  本进程没有意义。
+    DWORD pid_owner;
+    UINT_PTR owner_liveness;
 };
 
 struct FileMapData
@@ -226,6 +315,62 @@ struct FileMapData
     LARGE_INTEGER offset;
     LARGE_INTEGER mappedSize;
 };
+
+// 等待一个"有持有者"的互斥量时，阻塞切片的上界。遗弃只能靠探活发现，而线程
+// 退出不会往管道里投任何东西，所以必须周期性醒来重查一次：
+//   - 只有**已被占用**的互斥量才按这个粒度切片（空闲的互斥量本来就有 token，
+//     立刻返回，不进入轮询）；
+//   - 50ms 是延迟与唤醒次数的折中：Windows 的交接是内核事件驱动的、近似即时，
+//     移植层拿不到那个钩子，代价只能是"遗弃最多晚 50ms 被发现"。
+static const DWORD kAbandonPollMs = 50;
+
+// 持有者是否还活着。pid_owner == 0 表示没有持有者（已释放或从未获取）。
+static bool mutexOwnerAlive(const MutexData *data)
+{
+    if (data->tid_owner == 0 || data->pid_owner == 0)
+        return true;
+
+    if (data->pid_owner == (DWORD)GetCurrentProcessId())
+    {
+        // 同进程：问存活表。记录指针指向别的进程地址时没有意义，但那种情况
+        // 已经被上面的 pid 比较挡掉了。
+        if (data->owner_liveness == 0)
+            return true; // 老数据/未登记：按活着处理，不让等待者误判成遗弃
+        return ((ThreadLiveness *)data->owner_liveness)->alive.load();
+    }
+
+#if defined(__EMSCRIPTEN__)
+    // 浏览器里没有第二个进程，命名对象也不跨进程，不存在"别的进程死了"。
+    return true;
+#else
+    errno = 0;
+    if (kill((pid_t)data->pid_owner, 0) != 0)
+        return errno == EPERM; // EPERM = 进程在、只是无权向它发信号
+
+#if defined(__linux__)
+    // zombie：进程已经退出但父进程还没 reap，PID 仍然存在，kill(pid,0) 照样成功。
+    // Windows 上进程一终止它的内核对象就进入 signaled 状态，与"是否被 reap"无关，
+    // 所以这里用 /proc 的进程状态补上这一课（'Z' 视为已死）。读不到 /proc 就按
+    // 活着处理：宁可晚一个轮询切片发现遗弃，也不要把活锁误判成遗弃。
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%u/stat", (unsigned)data->pid_owner);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return true;
+    char buf[512] = { 0 };
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    // 格式：pid (comm) state ...；comm 里可能有空格和括号，从最后一个 ')' 之后取
+    const char *p = strrchr(buf, ')');
+    if (p && p[1] == ' ' && p[2] == 'Z')
+        return false;
+    return true;
+#else
+    return true;
+#endif
+#endif
+}
 
 struct TimerData
 {
@@ -252,6 +397,13 @@ struct HandleData
         FileMapData fmData;
         TimerData timerData;
     } data;
+#if SWINX_LOCAL_HANDLE_TABLE
+    // 进程内表专用：命名对象的信号通道用匿名管道，不再创建 FIFO 文件。
+    // 同一个槽位会被 Create/Open 出来的多个 handle 实例引用，它们必须共享
+    // 同一对 fd，否则本进程内 SetEvent 的信号传不到另一个 handle。
+    // -1 表示该槽位尚未创建管道；最后一个引用释放时关闭并复位。
+    int pipeFd[2];
+#endif
 };
 
 #pragma pack(push, 4)
@@ -273,10 +425,17 @@ struct TableHeader
 // finds them again (its early-break fires on garbage slots). Mixing
 // sizeof(HandleData) into the magic makes any layout change detectable, so
 // the table can discard the stale segment and recreate it from scratch.
+// 槽位布局代数：结构体"字节数"没变但字段语义变了也要 +1。
+// MutexData 加 recursion 字段就是这种情形 —— HandleData 的总大小由 szNick[MAX_PATH+1]
+// 决定，union 变大不一定改变 sizeof，仅靠 sizeof 的指纹抓不到旧段。
+//   1: 初始布局
+//   2: MutexData 增加 recursion（互斥量递归计数）
+//   3: MutexData 增加 pid_owner / owner_liveness（互斥量遗弃检测）
+static const uint32_t kTableLayoutVersion = 3;
 static const uint32_t kTableMagicBase = 0x534F5549u; // 'SOUI'
 static uint32_t tableMagic()
 {
-    return kTableMagicBase + (uint32_t)sizeof(HandleData);
+    return kTableMagicBase + (uint32_t)sizeof(HandleData) + (kTableLayoutVersion << 16);
 }
 
 /*--------------------------------------------------------------
@@ -322,11 +481,20 @@ class GLobalHandleTable {
     TableHeader *m_header;
     HandleData *m_table;
     uint32_t m_key;
+#if SWINX_LOCAL_HANDLE_TABLE
+    // 每槽一把进程内互斥量，供命名对象的 GlobalMutex 绑定（见其定义）。放在表里
+    // 而不是 HandleData 里，一是保持槽位布局仍是 POD（构造期的 value-init 语义），
+    // 二是不用为一个只在本进程内可见的对象去开 fcntl 锁文件。
+    std::recursive_mutex *m_slotLocks;
+#endif
 
   public:
     GLobalHandleTable(const char *name, uint32_t maxObjects, uint32_t key)
         : m_header(nullptr)
         , m_table(nullptr)
+#if SWINX_LOCAL_HANDLE_TABLE
+        , m_slotLocks(nullptr)
+#endif
     {
         setlocale(LC_ALL, "zh_CN.UTF-8"); // init locale
 
@@ -335,6 +503,12 @@ class GLobalHandleTable {
         // （HandleData 是 POD，零初始化即 type == HUnknown），不必逐槽置位。
         (void)name;
         m_table = new HandleData[maxObjects]();
+        m_slotLocks = new std::recursive_mutex[maxObjects];
+        for (uint32_t i = 0; i < maxObjects; i++)
+        {
+            m_table[i].pipeFd[0] = -1;
+            m_table[i].pipeFd[1] = -1;
+        }
         m_localHeader.key = key;
         m_localHeader.totalSize = maxObjects;
         m_localHeader.used = 0;
@@ -428,9 +602,12 @@ class GLobalHandleTable {
         // 这里在对象仍完整的第一行完成关停，重复调用是幂等的。
         swinx_stop_sigchld_drain_thread();
 #if SWINX_LOCAL_HANDLE_TABLE
+        // 表与槽位锁一起释放：进程退出时残留的 handle 已不会再取锁，顺序不影响行为。
         delete[] m_table;
         m_table = nullptr;
         m_header = nullptr;
+        delete[] m_slotLocks;
+        m_slotLocks = nullptr;
 #else
         if (m_sharedMem)
         {
@@ -450,6 +627,18 @@ class GLobalHandleTable {
         assert(m_table);
         return m_table + iHandle;
     }
+
+#if SWINX_LOCAL_HANDLE_TABLE
+    // 槽位独占的进程内互斥量。同一槽位可能被多个 handle 引用（Create + 多次
+    // Open），它们必须互斥；fcntl 记录锁是进程级的，对同进程内多个线程根本不
+    // 互斥，所以 local 构建不能沿用 TSemRwLock。
+    std::recursive_mutex *getSlotLock(int iHandle)
+    {
+        assert(m_slotLocks);
+        assert(iHandle >= 0 && (uint32_t)iHandle < getHeader()->totalSize);
+        return m_slotLocks + iHandle;
+    }
+#endif
 
     int findExistedHandleDataIndex(const char *name, int type)
     {
@@ -505,6 +694,54 @@ class GLobalHandleTable {
 
 static GLobalHandleTable s_globalHandleTable(kGlobalShareMemName, kGlobal_Handle_Size, kKey_SharedMem);
 
+#if SWINX_LOCAL_HANDLE_TABLE
+// local 构建里命名对象只在本进程内可见，保护它的锁也只需要进程内互斥，因此绑定
+// 槽位独占的 recursive_mutex（GLobalHandleTable::getSlotLock），不再像 shared 那
+// 样用 fcntl 记录锁。这样 local 构建完全不产生 /tmp/<ns>-flock-key-<key>.lock。
+//
+// 互斥语义与 shared 等价，不是"补上原先缺失的互斥"：fcntl 记录锁的所有权属于
+// 进程（同进程内重复加锁静默成功），但 shared 的实现外面套了一层 FlockGateState
+// （见 src/sharedmem.h 顶部：每锁文件一份进程内 gate 互斥量 + holders 计数），
+// 线程间互斥由那一层保证。这里的槽位 recursive_mutex 只是把同一件事换成本地
+// 原语：少一个锁文件、少一次 open + fcntl，也不再依赖 /tmp 可写。
+// 实测两种构建下 4 线程各 500 次 ReleaseSemaphore 都是 2000/2000 计数守恒、
+// lpPreviousCount 无重复；裸 fcntl 对照会丢更新。
+//
+// 用 recursive 而不是 mutex：readSignal() 自带一次 lock/unlock（bLock 默认 true），
+// 现有调用点靠 readSignal(false) 显式避开嵌套（见 SemaphoreOp::onWaitDone）。用
+// recursive 只是让将来不慎写成嵌套路径时退化为"可重入"而不是死锁；shared 侧的
+// gate 是不可重入 std::mutex，两种后端在这一点上刻意保留差异（local 更宽松）。
+// LocalHandleTableLock 出于同样理由也用 recursive。
+struct GlobalMutex
+{
+    std::recursive_mutex *m_mutex;
+    GlobalMutex()
+        : m_mutex(nullptr)
+    {
+    }
+    void init(std::recursive_mutex *pMutex)
+    {
+        m_mutex = pMutex;
+    }
+    void lock()
+    {
+        if (m_mutex)
+            m_mutex->lock();
+    }
+    void unlock()
+    {
+        if (m_mutex)
+            m_mutex->unlock();
+    }
+};
+
+// 三个调用点（NamedWaitbleObj / FileMapObject 的两处）只需要"绑定到槽位"，
+// 具体绑什么是构建期决定的，收在这里免得每处各写一遍 #if。
+inline void initNamedObjectLock(GlobalMutex &mutex, int idx)
+{
+    mutex.init(s_globalHandleTable.getSlotLock(idx));
+}
+#else
 struct GlobalMutex : TSemRwLock<1>
 {
     void lock()
@@ -516,6 +753,14 @@ struct GlobalMutex : TSemRwLock<1>
         unlockExclusive();
     }
 };
+
+// shared：命名对象由不同进程共用，互斥必须跨进程，锁落在
+// /tmp/<ns>-flock-key-<key>.lock 的 fcntl 记录锁上（持锁进程退出时内核自动释放）。
+inline void initNamedObjectLock(GlobalMutex &mutex, int idx)
+{
+    mutex.init(s_globalHandleTable.getHeader()->key + idx + 10000);
+}
+#endif
 
 struct NoNameWaitbleObj : _SynHandle
 {
@@ -572,10 +817,19 @@ struct NamedWaitbleObj : _SynHandle
 {
     int index;
     GlobalMutex mutex;
+#if SWINX_LOCAL_HANDLE_TABLE
+    // local 表：信号通道是槽位持有的匿名管道，同一槽位的多个 handle 实例共享。
+    int *pipeFd;
+#else
     int fifo;
+#endif
     NamedWaitbleObj()
         : index(-1)
+#if SWINX_LOCAL_HANDLE_TABLE
+        , pipeFd(nullptr)
+#else
         , fifo(-1)
+#endif
     {
     }
 
@@ -586,6 +840,18 @@ struct NamedWaitbleObj : _SynHandle
             // update global table
             s_globalHandleTable.getRwLock()->lockExclusive();
             HandleData *pData = s_globalHandleTable.getHandleData(index);
+#if SWINX_LOCAL_HANDLE_TABLE
+            // 管道 fd 属于槽位而非单个 handle：只有最后一个引用释放时才
+            // 关闭，否则同进程内其它 handle 的信号通道会被提前关掉。
+            if (pipeFd != nullptr && --pData->nRef == 0)
+            {
+                close(pipeFd[0]);
+                close(pipeFd[1]);
+                pipeFd[0] = pipeFd[1] = -1;
+                pData->type = HUnknown;
+                --s_globalHandleTable.getTableUsed();
+            }
+#else
             if (fifo != -1)
             {
                 close(fifo);
@@ -596,6 +862,7 @@ struct NamedWaitbleObj : _SynHandle
                 pData->type = HUnknown;
                 --s_globalHandleTable.getTableUsed();
             }
+#endif
             s_globalHandleTable.getRwLock()->unlockExclusive();
         }
     }
@@ -611,12 +878,20 @@ struct NamedWaitbleObj : _SynHandle
 
     int getReadFd() override
     {
+#if SWINX_LOCAL_HANDLE_TABLE
+        return pipeFd ? pipeFd[0] : -1;
+#else
         return fifo;
+#endif
     }
 
     int getWriteFd() override
     {
+#if SWINX_LOCAL_HANDLE_TABLE
+        return pipeFd ? pipeFd[1] : -1;
+#else
         return fifo;
+#endif
     }
 
     HandleData *handleData()
@@ -628,6 +903,20 @@ struct NamedWaitbleObj : _SynHandle
     bool init2(int idx)
     {
         HandleData *pData = s_globalHandleTable.getHandleData(idx);
+#if SWINX_LOCAL_HANDLE_TABLE
+        // 进程内命名对象不需要 FIFO 文件：按槽位建一对匿名管道，
+        // Create/Open 出来的 handle 共享它，信号只在进程内传递。
+        if (pData->pipeFd[0] == -1)
+        {
+            if (pipe(pData->pipeFd) != 0)
+            {
+                perror("pipe");
+                return false;
+            }
+        }
+        pipeFd = pData->pipeFd;
+        pData->nRef++;
+#else
         errno = NOERROR;
 
         mkdir(kFifoRoot, 0666); // make sure fifo root is valid
@@ -644,7 +933,8 @@ struct NamedWaitbleObj : _SynHandle
             return false;
         }
         pData->nRef++;
-        mutex.init(s_globalHandleTable.getHeader()->key + idx + 10000);
+#endif
+        initNamedObjectLock(mutex, idx);
         this->index = idx;
         return true;
     }
@@ -662,7 +952,9 @@ struct NamedWaitbleObj : _SynHandle
             assert(index != -1);
             HandleData *pData = s_globalHandleTable.getHandleData(index);
             strcpy(pData->szNick, pszName);
+#if !SWINX_LOCAL_HANDLE_TABLE
             sprintf(pData->szName, kFifoNameTemplate, index);
+#endif
             pData->type = type;
             pData->nRef = 0;
             onInit(pData, initData);
@@ -855,14 +1147,87 @@ struct SemaphoreOp : T
 template <typename T>
 struct MutexOp : T
 {
+    // 所有权 = 同一进程 + 同一线程。只比线程 ID 不够：`GetCurrentThreadId()`
+    // 返回的是 pthread_self()，它的值在不同进程里会重复（同一个可执行文件
+    // 每根线程的 TLS 地址基本一致，fork 出来的子进程更是原样复制），于是
+    // 命名互斥量在 shared 构建下会把"另一个进程的持有者"认成自己 —— 递归
+    // 获取直接成功、ReleaseMutex 也能随便过。pid_owner 是这个判定的必需项。
+    static bool ownedByCurrentThread(MutexData *data)
+    {
+        return data->tid_owner != 0 && data->tid_owner == GetCurrentThreadId() && data->pid_owner == GetCurrentProcessId();
+    }
+
+    bool isOwnedByCurrentThread() override
+    {
+        T::lock();
+        MutexData *data = (MutexData *)T::getData();
+        bool bOwned = ownedByCurrentThread(data);
+        T::unlock();
+        return bOwned;
+    }
+
+    bool tryAcquireReentrant() override
+    {
+        T::lock();
+        MutexData *data = (MutexData *)T::getData();
+        bool bOwned = ownedByCurrentThread(data);
+        if (bOwned)
+        {
+            data->recursion++;
+        }
+        T::unlock();
+        return bOwned;
+    }
+
     bool onWaitDone() override
     {
-        bool ret = T::readSignal();
-        if (!ret)
-            return false;
+        // 取信号与写所有者必须在同一临界区内完成：否则刚被唤醒的线程可能与
+        // 正在释放上一个持有者的线程交错，把 tid_owner 覆盖回 0。
+        T::lock();
+        bool ret = T::readSignal(false);
         MutexData *data = (MutexData *)T::getData();
-        data->tid_owner = GetCurrentThreadId();
-        return true;
+        if (ret)
+        {
+            data->tid_owner = GetCurrentThreadId();
+            data->recursion = 1;
+            data->pid_owner = GetCurrentProcessId();
+            data->owner_liveness = (UINT_PTR)currentThreadLiveness();
+        }
+        T::unlock();
+        return ret;
+    }
+
+    bool isAbandonable() override
+    {
+        T::lock();
+        MutexData *data = (MutexData *)T::getData();
+        bool bRet = data->tid_owner != 0;
+        T::unlock();
+        return bRet;
+    }
+
+    bool tryAcquireAbandoned() override
+    {
+        T::lock();
+        MutexData *data = (MutexData *)T::getData();
+        bool bTaken = false;
+        if (data->tid_owner != 0 && !mutexOwnerAlive(data))
+        {
+            // Windows：WAIT_ABANDONED 的调用方直接成为新持有者，递归计数为 1。
+            data->tid_owner = GetCurrentThreadId();
+            data->recursion = 1;
+            data->pid_owner = GetCurrentProcessId();
+            data->owner_liveness = (UINT_PTR)currentThreadLiveness();
+            // 遗弃者没有走 ReleaseMutex，通道里可能留着它上一次释放投递的字节
+            // （或者干脆是空的）。接管时清干净，否则我们会"自带一个信号"，
+            // 下一次等待直接返回 WAIT_OBJECT_0 而没真正拿到锁。
+            while (T::readSignal(false))
+            {
+            }
+            bTaken = true;
+        }
+        T::unlock();
+        return bTaken;
     }
 };
 
@@ -1630,7 +1995,7 @@ struct FileMapObject
                     errno = NOERROR;
                     pData->nRef++;
                     entry->refCount++;
-                    mutex.init(s_globalHandleTable.getHeader()->key + idx + 10000);
+                    initNamedObjectLock(mutex, idx);
                     this->index = idx;
                     return true;
                 }
@@ -1705,7 +2070,7 @@ struct FileMapObject
 
         errno = NOERROR;
         pData->nRef++;
-        mutex.init(s_globalHandleTable.getHeader()->key + idx + 10000);
+        initNamedObjectLock(mutex, idx);
         this->index = idx;
         return true;
     }
@@ -1985,7 +2350,16 @@ HANDLE WINAPI CreateMutexA(LPSECURITY_ATTRIBUTES lpMutexAttributes __attribute__
         ret = new NoNameMutexObj;
     }
 
-    MutexData data = { bInitialOwner ? GetCurrentThreadId() : 0 };
+    // Windows：bInitialOwner 时新句柄归当前线程所有，递归计数为 1，且对象处于
+    // 未信号状态（不投递 token）。
+    MutexData data = { 0, 0, 0, 0 };
+    if (bInitialOwner)
+    {
+        data.tid_owner = GetCurrentThreadId();
+        data.recursion = 1;
+        data.pid_owner = GetCurrentProcessId();
+        data.owner_liveness = (UINT_PTR)currentThreadLiveness();
+    }
     if (!ret->init(lpName, &data))
     {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -2019,15 +2393,32 @@ BOOL WINAPI ReleaseMutex(HANDLE h)
     if (hMutex->type != HMutex && hMutex->type != HNamedMutex)
         return FALSE;
     MutexData *data = (MutexData *)hMutex->getData();
-    if (data->tid_owner != GetCurrentThreadId())
+    // 所有权判定必须同时看进程：pthread_self() 的值在不同进程里会重复
+    // （命名互斥量跨进程共享同一槽位），只比线程 ID 会认错持有者。
+    if (data->tid_owner != GetCurrentThreadId() || data->pid_owner != GetCurrentProcessId())
         return FALSE;
-    BOOL bRet = hMutex->writeSignal();
-    if (bRet)
+
+    // 递归计数递减、清所有者、投递"已释放"信号，三步在同一临界区内完成，
+    // 避免等待线程在信号已投递、所有者还没清空之间抢到半成品状态。
+    hMutex->lock();
+    data = (MutexData *)hMutex->getData();
+    if (data->tid_owner != GetCurrentThreadId() || data->pid_owner != GetCurrentProcessId() || data->recursion <= 0)
     {
-        hMutex->lock();
-        data->tid_owner = 0;
         hMutex->unlock();
+        return FALSE;
     }
+    if (--data->recursion > 0)
+    {
+        // 同一线程还持有着，Windows 语义下这次 Release 只是把计数减一
+        hMutex->unlock();
+        return TRUE;
+    }
+    data->recursion = 0;
+    data->tid_owner = 0;
+    data->pid_owner = 0;
+    data->owner_liveness = 0;
+    BOOL bRet = hMutex->writeSignal();
+    hMutex->unlock();
     return bRet;
 }
 
@@ -2148,40 +2539,55 @@ DWORD WINAPI WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds)
         CloseHandle(hTmp);
         return WAIT_ABANDONED;
     }
-start_wait:
-    uint64_t ts1 = GetTickCount64();
-    int ret = selectfds(&fd, 1, dwMilliseconds, nullptr);
-    if (ret == 0)
+    // Windows：等待一个已由本线程持有的互斥量立即成功，并递增递归计数；
+    // 它没有信号字节可等（管道里是空的），必须在 select 之前处理。
+    if (synObj->tryAcquireReentrant())
     {
         CloseHandle(hTmp);
-        return WAIT_TIMEOUT;
+        return WAIT_OBJECT_0;
     }
-    else if (ret < 0)
     {
-        // error
-        CloseHandle(hTmp);
-        return WAIT_ABANDONED;
-    }
-    else
-    {
-        if (synObj->onWaitDone())
+        const uint64_t ts1 = GetTickCount64();
+        DWORD dwRemain = dwMilliseconds;
+        for (;;)
         {
-            CloseHandle(hTmp);
-            return WAIT_OBJECT_0;
-        }
-        else
-        {
-            if (dwMilliseconds != INFINITE)
+            // 被遗弃的互斥量不会投递任何信号（持有者没走 ReleaseMutex，直接没了），
+            // 只能主动探活：谁先发现谁接管，并照 Windows 返回 WAIT_ABANDONED。
+            if (synObj->tryAcquireAbandoned())
+            {
+                CloseHandle(hTmp);
+                return WAIT_ABANDONED;
+            }
+
+            // 有持有者的互斥量才切片轮询；其它对象（事件/信号量/定时器/file map）
+            // 的信号是投递式的，等不到就是真等不到，照原样阻塞。
+            DWORD dwSlice = dwRemain;
+            if (synObj->isAbandonable() && (dwSlice == INFINITE || dwSlice > kAbandonPollMs))
+                dwSlice = kAbandonPollMs;
+
+            int ret = selectfds(&fd, 1, dwSlice, nullptr);
+            if (ret < 0)
+            {
+                CloseHandle(hTmp);
+                return WAIT_ABANDONED;
+            }
+            if (ret > 0 && synObj->onWaitDone())
+            {
+                CloseHandle(hTmp);
+                return WAIT_OBJECT_0;
+            }
+            // ret == 0 只是这一片到期（可能只是遗弃轮询的切片），
+            // ret > 0 但没取到信号说明被别的等待者抢走了，两者都要看总时限。
+            if (dwRemain != INFINITE)
             {
                 uint64_t ts2 = GetTickCount64();
-                if (ts2 - ts1 > dwMilliseconds)
+                if (ts2 - ts1 >= dwRemain)
                 {
                     CloseHandle(hTmp);
                     return WAIT_TIMEOUT;
                 }
-                dwMilliseconds -= ts2 - ts1;
+                dwRemain = dwMilliseconds - (DWORD)(ts2 - ts1);
             }
-            goto start_wait;
         }
     }
 }
@@ -2326,6 +2732,8 @@ DWORD WINAPI WaitForMultipleObjects(DWORD nCount, const HANDLE *lpHandles, BOOL 
         return 0;
     int fd[MAXIMUM_WAIT_OBJECTS] = { 0 };
     bool states[MAXIMUM_WAIT_OBJECTS] = { false };
+    bool owned[MAXIMUM_WAIT_OBJECTS] = { false };   // 已由本线程持有的互斥量
+    bool counted[MAXIMUM_WAIT_OBJECTS] = { false }; // 递归计数已在本次调用中递增
     HANDLE tmpHandles[MAXIMUM_WAIT_OBJECTS] = { 0 };
     s_globalHandleTable.getRwLock()->lockShared();
     for (DWORD i = 0; i < nCount; i++)
@@ -2335,6 +2743,16 @@ DWORD WINAPI WaitForMultipleObjects(DWORD nCount, const HANDLE *lpHandles, BOOL 
             tmpHandles[i] = AddHandleRef(lpHandles[i]);
             _SynHandle *e = GetSynHandle(tmpHandles[i]);
             fd[i] = e->getReadFd();
+            // Windows：等待自己已持有的互斥量立即成功。它已处于"被持有"状态，
+            // 管道里没有 token，必须从 select 集合里摘掉并直接标记为满足；
+            // 递归计数在本次调用确实拿到它时才递增（见下方 counted），
+            // 避免 wait-any 里没被选中也凭空加了一层。
+            if (e->isOwnedByCurrentThread())
+            {
+                owned[i] = true;
+                states[i] = true;
+                fd[i] = -1;
+            }
         }
         else
         {
@@ -2349,14 +2767,91 @@ start_wait:
     DWORD dwToInit = dwMilliseconds;
     uint64_t ts1_all = GetTickCount64();
     DWORD nRet = 0;
+    bool bAbandoned = false;
     for (;;)
     {
-        uint64_t ts1 = GetTickCount64();
-        nRet = selectfds(fd, nCount, dwMilliseconds, states);
-        if (nRet <= 0)
+        // Win32 是"按索引扫描对象状态"：哪个下标先满足就返回哪个，被遗弃的互斥量
+        // 也算满足。所以先做一次零时延探测 —— 已经有信号的对象必须优先于后面
+        // 下标上的遗弃对象被选中，只查遗弃会让 WAIT_OBJECT_0 + i 变成
+        // WAIT_ABANDONED_0 + j。
+        // 探测写进 states 的副本：selectfds 会把"已就绪"写回 states，真写回去
+        // 就等于把该对象标记成已满足、从后面的等待集合里摘掉，于是真正的等待
+        // 只能耗完整个时限再由收尾逻辑补回结果。
+        bool bAnyReady = false;
         {
-            nRet = nRet == 0 ? WAIT_TIMEOUT : WAIT_ABANDONED;
-            break; // timeout or error
+            bool probeStates[MAXIMUM_WAIT_OBJECTS];
+            memcpy(probeStates, states, sizeof(states));
+            int nReady = selectfds(fd, nCount, 0, probeStates);
+            if (nReady < 0)
+            {
+                nRet = WAIT_ABANDONED;
+                break; // error
+            }
+            bAnyReady = nReady > 0;
+        }
+
+        if (!bAnyReady)
+        {
+            // 没有就绪对象时才查遗弃：被遗弃的互斥量不会投递信号，光等只能等到超时。
+            // wait-any 返回 WAIT_ABANDONED_0 + i，wait-all 返回 WAIT_ABANDONED_0。
+            DWORD iAbandoned = (DWORD)-1;
+            for (DWORD i = 0; i < nCount; i++)
+            {
+                if (tmpHandles[i] == INVALID_HANDLE_VALUE || owned[i])
+                    continue;
+                _SynHandle *e = GetSynHandle(tmpHandles[i]);
+                if (e && e->tryAcquireAbandoned())
+                {
+                    iAbandoned = i;
+                    break;
+                }
+            }
+            if (iAbandoned != (DWORD)-1)
+            {
+                nRet = bWaitAll ? (DWORD)WAIT_ABANDONED_0 : (DWORD)(WAIT_ABANDONED_0 + iAbandoned);
+                bAbandoned = true;
+                break;
+            }
+        }
+
+        // 集合里只要有一个"已被占用"的互斥量，就按 kAbandonPollMs 切片，好让持有者
+        // 消失后能及时醒来；没有这种对象时照旧一次等到时限。
+        DWORD dwSlice = dwMilliseconds;
+        if (dwSlice == INFINITE || dwSlice > kAbandonPollMs)
+        {
+            bool bPoll = false;
+            for (DWORD i = 0; i < nCount && !bPoll; i++)
+            {
+                if (tmpHandles[i] == INVALID_HANDLE_VALUE || owned[i])
+                    continue;
+                _SynHandle *e = GetSynHandle(tmpHandles[i]);
+                if (e && e->isAbandonable())
+                    bPoll = true;
+            }
+            if (bPoll)
+                dwSlice = kAbandonPollMs;
+        }
+
+        int nSelected = selectfds(fd, nCount, dwSlice, states);
+        if (nSelected < 0)
+        {
+            nRet = WAIT_ABANDONED;
+            break; // error
+        }
+        if (nSelected == 0)
+        {
+            // 切片到期不等于总超时：还有剩余时间就回去重查一次遗弃。
+            // INFINITE 等待在这条路上会一直按 kAbandonPollMs 轮询。
+            if (dwMilliseconds == INFINITE)
+                continue;
+            uint64_t tsNow = GetTickCount64();
+            if (tsNow - ts1_all >= dwToInit)
+            {
+                nRet = WAIT_TIMEOUT;
+                break;
+            }
+            dwMilliseconds = dwToInit - (DWORD)(tsNow - ts1_all);
+            continue;
         }
         if (!bWaitAll)
         {
@@ -2387,19 +2882,19 @@ start_wait:
                 nRet = WAIT_OBJECT_0;
                 break;
             }
-            uint64_t ts2 = GetTickCount64();
             if (dwMilliseconds != INFINITE)
             {
-                if (ts2 - ts1 > dwMilliseconds)
+                uint64_t ts2 = GetTickCount64();
+                if (ts2 - ts1_all >= dwToInit)
                 {
                     nRet = WAIT_TIMEOUT;
                     break;
                 }
-                dwMilliseconds -= ts2 - ts1;
+                dwMilliseconds = dwToInit - (DWORD)(ts2 - ts1_all);
             }
         }
     }
-    if (nRet >= WAIT_OBJECT_0)
+    if (nRet >= WAIT_OBJECT_0 && !bAbandoned)
     {
         // check for state again
         bool bValid = true;
@@ -2412,8 +2907,22 @@ start_wait:
             {
                 if (!states[i])
                     continue;
-                if (tmpHandles[i] == INVALID_HANDLE_VALUE
-                    || GetSynHandle(tmpHandles[i])->onWaitDone())
+                bool bGot = false;
+                if (tmpHandles[i] == INVALID_HANDLE_VALUE)
+                    bGot = true;
+                else
+                {
+                    _SynHandle *e = GetSynHandle(tmpHandles[i]);
+                    // 已持有的互斥量：这一次调用才真正"拿到"它，递归计数 +1
+                    if (owned[i])
+                    {
+                        bGot = e->tryAcquireReentrant();
+                        counted[i] = bGot;
+                    }
+                    else
+                        bGot = e->onWaitDone();
+                }
+                if (bGot)
                 {
                     nRet = WAIT_OBJECT_0 + i;
                     bValid = true;
@@ -2426,8 +2935,17 @@ start_wait:
         {
             for (DWORD i = 0; i < nCount; i++)
             {
-                if (states[i] && tmpHandles[i] != INVALID_HANDLE_VALUE
-                    && !GetSynHandle(tmpHandles[i])->onWaitDone())
+                if (!states[i] || tmpHandles[i] == INVALID_HANDLE_VALUE)
+                    continue;
+                _SynHandle *e = GetSynHandle(tmpHandles[i]);
+                if (owned[i])
+                {
+                    // 递归计数每次调用只加一次；重试循环里视为已经满足
+                    if (!counted[i])
+                        counted[i] = e->tryAcquireReentrant();
+                    continue;
+                }
+                if (!e->onWaitDone())
                 {
                     states[i] = false; // reset to false
                     bValid = false;
@@ -2451,6 +2969,23 @@ start_wait:
             }
             if (nRet != WAIT_TIMEOUT)
                 goto start_wait;
+        }
+        else if (bWaitAll)
+        {
+            // 所有对象都已满足，但主循环可能因为"没有可 select 的 fd"
+            // （例如全部是已持有的互斥量）而先走了超时分支，这里补上成功码；
+            // 只有全部 states 为真才补，否则保留原来的超时/错误码。
+            bool bAll = true;
+            for (DWORD i = 0; i < nCount; i++)
+            {
+                if (!states[i])
+                {
+                    bAll = false;
+                    break;
+                }
+            }
+            if (bAll)
+                nRet = WAIT_OBJECT_0;
         }
     }
 

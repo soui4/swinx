@@ -81,16 +81,17 @@ Swinx 采用以下策略实现跨平台兼容：
                             ↓
         ┌───────────────────┴───────────────────┐
         ↓                                       ↓
-┌──────────────────┐                  ┌──────────────────┐
-│  Anonymous Obj   │                  │   Named Obj      │
-│  (pthread-based) │                  │ (FIFO + Shm)     │
-└──────────────────┘                  └──────────────────┘
+┌──────────────────┐                  ┌──────────────────────────┐
+│  Anonymous Obj   │                  │   Named Obj              │
+│  (pthread-based) │                  │ (shared: FIFO /          │
+│                  │                  │  local: 匿名 pipe)       │
+└──────────────────┘                  └──────────────────────────┘
         ↓                                       ↓
-┌──────────────────┐                  ┌──────────────────┐
-│ pthread_mutex    │                  │ Global Handle    │
-│ pthread_cond     │                  │ Table (Shm)      │
-│ pipe(fd[2])      │                  │ pipe(fifo)       │
-└──────────────────┘                  └──────────────────┘
+┌──────────────────┐                  ┌──────────────────────────┐
+│ pthread_mutex    │                  │ Handle Table             │
+│ pthread_cond     │                  │ shared: Shm + FIFO       │
+│ pipe(fd[2])      │                  │ local:  堆表 + pipe(fd)  │
+└──────────────────┘                  └──────────────────────────┘
 ```
 
 ### 2.2 设计模式
@@ -197,7 +198,7 @@ BOOL WINAPI CloseHandle(HANDLE h)
     if (!h)
         return TRUE;
     _Handle *handle = AsHandle(h);
-    if (!handle->cbFree) // 静态对象不释放
+    if (!handle->cbFree) // for static handle (stockobject etc.), cbFree is null and should not been free.
         return TRUE;
     handle->mutex.lock();
     BOOL bFree = --handle->nRef == 0;
@@ -292,6 +293,10 @@ VOID WINAPI ReleaseSRWLockShared(PSRWLOCK SRWLock)
 ```
 
 ### 4.3 互斥量 (Mutex)
+
+> 本节是设计初期的抽象形态（用宿主 pthread 互斥量直接承载）。当前实现是"共享槽位
+> 记录所有者线程 + 递归计数 + 管道信号"，所有权属于线程而非 handle，支持同线程
+> 递归获取；见 §6.6.3 与 `src/platform/posix/sysobjs.cpp` 的 `MutexOp`。
 
 #### 4.3.1 数据结构
 
@@ -491,19 +496,30 @@ static GLobalHandleTable s_globalHandleTable(kGlobalShareMemName,
                                              kKey_SharedMem);
 ```
 
-> 从 2026-11 起，iOS / Android / OHOS / wasm / FreeRTOS 默认把这张表换成进程内表（不再构造 `SharedMemory`）；macOS 与桌面 Linux 仍使用共享内存表——macOS 不支持通过 HWND 跨进程 `SendMessage`/`PostMessage`，但命名事件 / 互斥量 / 信号量仍可借助这张表跨进程同步。槽位数、跨进程语义与配置方式见《swinx-命名句柄表说明》。共享段、锁文件、FIFO 与命名文件映射的名字还带构建期命名空间（CMake 选项 `SWINX_IPC_NAMESPACE`），同一份构建的进程互通，不同构建互不命中。
+> 从 2026-11 起，iOS / Android / OHOS / wasm / FreeRTOS 默认把这张表换成进程内表（不再构造 `SharedMemory`）；macOS 与桌面 Linux 仍使用共享内存表——macOS 不支持通过 HWND 跨进程 `SendMessage`/`PostMessage`，但命名事件 / 互斥量 / 信号量仍可借助这张表跨进程同步。从 2026-12 起，local 模式还**同时把命名同步对象的信号通道从 FIFO 换成匿名管道**（见 §5.4）：表在进程堆上，配对 fd 存在槽位的 `pipeFd[2]` 里，由同进程 Create/Open 出的 handle 共享，最后一个引用释放时才关闭。命名对象的内部锁（`GlobalMutex`）也一并改成每槽一把进程内 `std::recursive_mutex`，不再创建 fcntl 锁文件。因此 local 模式不产生共享段、表锁文件、FIFO 和对象锁文件，也不存在跨进程串信号的问题（细节见《swinx-命名句柄表说明》§3.2）。槽位数、引用计数细节与配置方式见《swinx-命名句柄表说明》§3.2。shared 模式下共享段、锁文件、FIFO 与命名文件映射的名字带构建期命名空间（CMake 选项 `SWINX_IPC_NAMESPACE`），同一份构建的进程互通，不同构建互不命中。
 
 ### 5.2 命名对象基类
+
+两种模式共用同一个基类，但信号通道的成员和生命周期不同（以下为简化示意，实际代码见 `swinx/src/platform/posix/sysobjs.cpp`）：
 
 ```cpp
 struct NamedWaitbleObj : _SynHandle
 {
-    int index;              // 在全局表中的索引
-    GlobalMutex mutex;      // 保护对象操作的互斥锁
-    int fifo;               // FIFO 文件描述符
-    
+    int index;              // 在表中的槽位索引
+    GlobalMutex mutex;      // 保护对象操作的互斥锁：shared 绑 fcntl 记录锁，local 绑槽位互斥量
+#if SWINX_LOCAL_HANDLE_TABLE
+    int *pipeFd;            // 指向槽位持有的一对匿名管道 fd（Create/Open 共享）
+#else
+    int fifo;               // FIFO 文件描述符（同一构建内的进程共享）
+#endif
+
     NamedWaitbleObj()
-        : fifo(-1), index(-1)
+        : index(-1)
+#if SWINX_LOCAL_HANDLE_TABLE
+        , pipeFd(nullptr)
+#else
+        , fifo(-1)
+#endif
     {
     }
 
@@ -513,6 +529,17 @@ struct NamedWaitbleObj : _SynHandle
         {
             s_globalHandleTable.getRwLock()->lockExclusive();
             HandleData *pData = s_globalHandleTable.getHandleData(index);
+#if SWINX_LOCAL_HANDLE_TABLE
+            // fd 属于槽位：只有最后一个引用释放时才关闭并复位
+            if (pipeFd != nullptr && --pData->nRef == 0)
+            {
+                close(pipeFd[0]);
+                close(pipeFd[1]);
+                pData->pipeFd[0] = pData->pipeFd[1] = -1;
+                pData->type = HUnknown;
+                --s_globalHandleTable.getTableUsed();
+            }
+#else
             if (fifo != -1)
                 close(fifo);
             if (--pData->nRef == 0)
@@ -521,11 +548,14 @@ struct NamedWaitbleObj : _SynHandle
                 pData->type = HUnknown;
                 --s_globalHandleTable.getTableUsed();
             }
+#endif
             s_globalHandleTable.getRwLock()->unlockExclusive();
         }
     }
 };
 ```
+
+> 注意 local 分支的 `close` 只在 `nRef` 归零时执行：`pipeFd` 由同槽位的所有 handle 共用，任何一个 handle 提前 `close` 都会切断其它 handle 的信号通道。shared 分支的 `fifo` fd 是每个 handle 各自 `open` 的，所以可以随各自 handle 关闭。
 
 ### 5.3 命名对象创建流程
 
@@ -601,35 +631,51 @@ HANDLE OpenExistObject(const char *name, int type)
 }
 ```
 
-### 5.4 FIFO 通信机制
+### 5.4 命名对象的信号通道：shared FIFO / local 匿名管道
 
-命名对象使用 FIFO（命名管道）实现跨进程信号传递：
+命名对象的"通知"最终都落成往 read/write fd 写一个字节，但 fd 的来源按构建模式分流：
+
+| | shared | local |
+| --- | --- | --- |
+| 通道 | `/tmp/<ns>-fifo.<slot>` 命名 FIFO | `pipe()` 匿名管道，fd 存在 `HandleData::pipeFd[2]` |
+| 谁创建 | 第一个占用槽位的进程 `mkfifo` + `open(O_RDWR)` | 第一个占用槽位的 handle 调用 `pipe()` |
+| 同对象多 handle | 各自 `open` 同一 FIFO 路径 | 共用槽位里同一对 fd |
+| 跨进程 | 可以（同一命名空间内按名字命中同一槽位） | 不可以（表名与 fd 都不共享） |
+| 清理 | 最后一个句柄关闭时 `unlink` FIFO | 最后一个引用释放时 `close` 两个 fd 并复位 `-1` |
+
+shared 分支（`SWINX_LOCAL_HANDLE_TABLE=0`）：
 
 ```cpp
-struct NamedWaitbleObj : _SynHandle
+bool NamedWaitbleObj::init2(int idx)
 {
-    int fifo;  // FIFO 文件描述符
-    
-    bool init(LPCSTR pszName, void *initData) override
-    {
-        // 1. 在全局表中分配条目
-        index = s_globalHandleTable.allocHandleData();
-        
-        // 2. 创建 FIFO
-        char fifoName[MAX_PATH];
-        snprintf(fifoName, MAX_PATH, "%s.fifo", pszName);
-        mkfifo(fifoName, 0666);
-        fifo = open(fifoName, O_RDWR);
-        
-        // 3. 注册到全局表
-        HandleData *pData = s_globalHandleTable.getHandleData(index);
-        pData->type = type;
-        strcpy(pData->szName, fifoName);
-        
-        return true;
-    }
-};
+    HandleData *pData = s_globalHandleTable.getHandleData(idx);
+    mkdir(kFifoRoot, 0666);
+    mkfifo(pData->szName, 0666);          // /tmp/<ns>-fifo.<slot>
+    fifo = open(pData->szName, O_RDWR);   // 读写方式打开，避免阻塞
+    ++pData->nRef;
+    // ...
+}
+int getReadFd()  { return fifo; }   // 读写同一个 fd
+int getWriteFd() { return fifo; }
 ```
+
+local 分支（`SWINX_LOCAL_HANDLE_TABLE=1`）：
+
+```cpp
+bool NamedWaitbleObj::init2(int idx)
+{
+    HandleData *pData = s_globalHandleTable.getHandleData(idx);
+    if (pData->pipeFd[0] == -1)
+        pipe(pData->pipeFd);      // 每个槽位只建一次
+    pipeFd = pData->pipeFd;       // Create/Open 出的多个 handle 指向同一对 fd
+    ++pData->nRef;
+    // ...
+}
+int getReadFd()  { return pipeFd ? pipeFd[0] : -1; }
+int getWriteFd() { return pipeFd ? pipeFd[1] : -1; }
+```
+
+> **为什么 local 不用 FIFO**：旧实现中 local 也按槽位建 FIFO，但表名按进程隔离，每个进程都从槽位 0 开始分配，两个无关进程用不同对象名却会打开同一个 `/tmp/<ns>-fifo.0`——A 进程 `SetEvent` 写的字节会被 B 进程读到（误唤醒），任一进程 `CloseHandle` 还会 unlink 另一个进程正在用的路径。匿名管道无路径名，天然按进程隔离。详见《swinx-命名句柄表说明》§3.2。
 
 ---
 
@@ -640,7 +686,8 @@ struct NamedWaitbleObj : _SynHandle
 Swinx **不使用 pthread_cond_wait**，而是采用 **select + pipe/fifo** 的机制实现等待功能：
 
 - **匿名对象**: 使用 `pipe(fd[2])` 创建管道
-- **命名对象**: 使用 FIFO（命名管道）
+- **命名对象（shared）**: 使用 FIFO（命名管道），见 §5.4
+- **命名对象（local）**: 同样使用 `pipe()` 匿名管道，fd 存在表槽位里并由同进程多个 handle 共享，见 §5.4
 - **信号通知**: 通过 `write(fd, "a", 1)` 写入单字节数据
 - **等待检测**: 使用 `select()` 监测文件描述符可读事件
 
@@ -998,21 +1045,92 @@ struct SemaphoreOp : T
 #### 6.6.3 互斥量对象
 
 ```cpp
+struct MutexData
+{
+    tid_t tid_owner;        // 当前所有者线程
+    LONG  recursion;        // 递归计数：Wait 两次就是 2，需要 Release 两次
+    DWORD pid_owner;        // 所有者所在进程（跨进程遗弃检测用）
+    UINT_PTR owner_liveness;// 所有者线程在"线程存活表"里的记录地址
+};
+
 template <typename T>
 struct MutexOp : T
 {
+    // 同线程再次等待：Windows 语义是立即成功并 +1 层，不需要信号字节
+    bool tryAcquireReentrant() override
+    {
+        T::lock();
+        MutexData *data = (MutexData *)T::getData();
+        bool bOwned = data->tid_owner != 0 && data->tid_owner == GetCurrentThreadId();
+        if (bOwned)
+            data->recursion++;
+        T::unlock();
+        return bOwned;
+    }
+
     bool onWaitDone() override
     {
-        bool ret = T::readSignal();
-        if (!ret)
-            return false;
-        
+        // 取信号与写所有者放在同一临界区，避免与释放者交错
+        T::lock();
+        bool ret = T::readSignal(false);
         MutexData *data = (MutexData *)T::getData();
-        data->tid_owner = GetCurrentThreadId();  // 记录所有者
-        return true;
+        if (ret)
+        {
+            data->tid_owner = GetCurrentThreadId();
+            data->recursion = 1;
+            data->pid_owner = GetCurrentProcessId();
+            data->owner_liveness = (UINT_PTR)currentThreadLiveness();
+        }
+        T::unlock();
+        return ret;
+    }
+
+    // WAIT_ABANDONED：所有者已经不在了，谁先发现谁接管
+    bool tryAcquireAbandoned() override
+    {
+        T::lock();
+        MutexData *data = (MutexData *)T::getData();
+        bool bTaken = false;
+        if (data->tid_owner != 0 && !mutexOwnerAlive(data))
+        {
+            data->tid_owner = GetCurrentThreadId();
+            data->recursion = 1;
+            data->pid_owner = GetCurrentProcessId();
+            data->owner_liveness = (UINT_PTR)currentThreadLiveness();
+            while (T::readSignal(false)) { } // 清掉残留 token
+            bTaken = true;
+        }
+        T::unlock();
+        return bTaken;
     }
 };
 ```
+
+要点：
+
+- **所有权属于线程，不属于 handle**：同一线程拿另一个 `OpenMutex` 出来的 handle 再等也成功并 +1 层，这与 Win32 一致；别的线程仍然被挡在管道信号上。
+- **所有权判定必须"进程 + 线程"两条一起比**（`MutexOp::ownedByCurrentThread`）。`GetCurrentThreadId()` 返回的是 `pthread_self()`，它的值在不同进程之间会重复（同一个可执行文件里每根线程的 TLS 地址基本一致，`fork` 出来的子进程更是原样复制）。命名互斥量跨进程共享同一个槽位，只比线程 ID 会把另一个进程的持有者认成自己 —— 递归获取直接成功、`ReleaseMutex` 也能随便通过，连"持有者已消失"都观察不到。`pid_owner` 就是为这条判定加的。
+- **递归计数由 `WaitForSingleObject` 在 `select` 之前处理**（`tryAcquireReentrant`）：已持有时管道里没有 token，等下去必然超时，必须走快路径。
+- **`ReleaseMutex` 递减计数**，只有减到 0 才清 `tid_owner` 并写信号；计数为 0 时再 `Release` 返回 `FALSE`。
+- **`WaitForMultipleObjects`**：已持有的互斥量在进入 `select` 前从 fd 集合摘掉并标记为满足，调用真正选中它时再 +1 层；`wait-all` 若所有对象都已满足而主循环因"没有可 select 的 fd"先走超时分支，末尾按 `states` 补回 `WAIT_OBJECT_0`。
+- `MutexData` 从 `tid_t` 扩到 `tid_t + LONG + DWORD + UINT_PTR`。`HandleData` 的总大小由 `szNick[MAX_PATH+1]` 决定，union 变大不一定改变 `sizeof`（x86-64 实测仍为 1168B），所以 `tableMagic()` 额外加了 `kTableLayoutVersion` 代数（本次 +1 到 3），旧构建留下的共享段会被判定为不兼容并自动丢弃重建（见《swinx-命名句柄表说明》§3.2）。
+
+#### 6.6.4 互斥量的遗弃语义（WAIT_ABANDONED）
+
+Win32 的语义是：持有者**线程**结束时没有 `ReleaseMutex`，内核把该互斥量标记为"遗弃"，下一个等待者立刻拿到 `WAIT_ABANDONED` 并成为新持有者（递归计数为 1）。用管道信号实现时这件事不会自动发生 —— 线程消失不会往 fd 里写任何字节 —— 所以必须主动探活。
+
+三个部件：
+
+1. **线程存活表**（`ThreadLiveness`，`sysobjs.cpp`）。POSIX 没有"这个线程还在吗"的直接探针：`pthread_kill` 需要一个 `pthread_t`，而 `pthread_t` 在线程 join 之后会被复用，拿旧值去问会问到一个无关的活线程。于是给每根线程挂一条永久记录，`pthread_key_create` 的析构回调在线程退出时把 `alive` 置 `false`；互斥量只存记录地址，判断退化为一次原子读。记录只增不减（每线程几十字节），表本身是函数局部 `static`、无析构函数（leak-on-purpose，理由见 AGENTS.md §5）。
+2. **跨进程**：`pid_owner` 与当前进程不同时，用 `kill(pid, 0)` 探活（`EPERM` 也算活着）。这是命名互斥量在 shared 构建下唯一的遗弃线索 —— 别的进程里的线程地址在本进程没有意义，也不去解引用。Linux 上还要补一条：**zombie 进程的 PID 仍然存在，`kill(pid,0)` 照样成功**，所以再读一次 `/proc/<pid>/stat` 的进程状态，`Z` 视为已死（Windows 上进程一终止对象就进入 signaled 状态，与被不被 reap 无关）。`/proc` 读不到就按活着处理。浏览器（`__EMSCRIPTEN__`）没有第二个进程，这条分支恒为"活着"。
+3. **发现时机**。`WaitForSingleObject` 在进入 `select` 前查一次；如果对象处于"被占用"状态（`isAbandonable()`），阻塞切片被压到 `kAbandonPollMs`（50ms），每片醒来重查。代价是**竞争路径**上每 50ms 一次唤醒，收益是遗弃最多晚 50ms 被发现；空闲互斥量本来就有 token，不进入轮询。`WaitForMultipleObjects` 同样按 50ms 切片，并在每次等待前先做一次零时延探测：Win32 是"按下标扫描对象状态"，已经就绪的对象必须优先于后面下标上的遗弃对象。
+
+与 Win32 的残差（就地说明）：
+
+- **延迟**：Windows 由内核事件驱动、近似即时；移植层最坏晚一个轮询切片。
+- **跨进程只能判到"进程"粒度**：shared 模式下若持有者**进程**还活着、只是那根**线程**退出了，另一个进程无从查证，会一直等到超时（同进程内是准确的）。
+- `WaitForMultipleObjects(fWaitAll=TRUE)` 遇到遗弃返回 `WAIT_ABANDONED_0`，但不会像 Windows 那样把其余对象一并收归己有。
+
 
 ### 6.7 信号触发机制
 
@@ -1067,35 +1185,9 @@ struct NoNameWaitbleObj : _SynHandle
 };
 ```
 
-### 6.9 命名对象的 FIFO 创建
+### 6.9 命名对象的信号通道创建
 
-```cpp
-struct NamedWaitbleObj : _SynHandle
-{
-    int index;   // 全局表索引
-    GlobalMutex mutex;
-    int fifo;    // FIFO 文件描述符
-    
-    bool init(LPCSTR pszName, void *initData) override
-    {
-        // 在全局表中注册
-        index = s_globalHandleTable.allocHandleData();
-        
-        // 创建 FIFO
-        HandleData *pData = s_globalHandleTable.getHandleData(index);
-        mkdir(kFifoRoot, 0666);
-        int ret = mkfifo(pData->szName, 0666);
-        
-        // 打开 FIFO（读写模式避免阻塞）
-        fifo = open(pData->szName, O_RDWR);
-        
-        return true;
-    }
-    
-    int getReadFd() override { return fifo; }
-    int getWriteFd() override { return fifo; }
-};
-```
+见 §5.4。摘要：shared 分支在 `init2` 里 `mkfifo` + `open(O_RDWR)` 并让读写 fd 指向同一 FIFO；local 分支按槽位 `pipe()` 一次，读写端分别取 `pipeFd[0]` / `pipeFd[1]`，同一进程内 Create/Open 出的 handle 共用这一对 fd，最后一个引用释放时才关闭。两条分支的等待通知逻辑（`select` + 单字节读写）完全一致。
 
 ---
 
@@ -1254,7 +1346,7 @@ CloseHandle(hMutex);
 ### 9.1 技术亮点
 
 1. **统一的对象模型**: 通过 `_Handle` 结构统一管理所有内核对象类型
-2. **双模实现策略**: 匿名对象使用 pthread 高效实现，命名对象使用 FIFO+ 共享内存
+2. **双模实现策略**: 匿名对象使用 pthread 高效实现；命名对象在 shared 模式下用 FIFO + 共享内存，在 local 模式下用匿名管道 + 进程内表
 3. **模板元编程**: 使用 CRTP 模式实现代码复用和类型安全
 4. **跨进程共享**: 通过共享内存全局表实现真正的跨进程对象语义
 5. **RAII 资源管理**: 引用计数和自动资源清理机制
@@ -1262,7 +1354,7 @@ CloseHandle(hMutex);
 ### 9.2 性能优化
 
 - **匿名对象零开销**: 直接使用 pthread 原语，无额外开销
-- **命名对象延迟创建**: FIFO 仅在需要时创建
+- **命名对象延迟创建**: shared 的 FIFO / local 的匿名管道均按槽位在首次使用时创建
 - **引用计数优化**: 使用原子操作减少锁竞争
 - **等待多路复用**: 使用 select/poll 实现高效的 WaitForMultipleObjects
 
@@ -1277,12 +1369,12 @@ CloseHandle(hMutex);
 ### 9.4 局限性与改进方向
 
 **当前局限性**：
-- 命名对象依赖文件系统（FIFO）
+- shared 模式下命名同步对象依赖文件系统（FIFO）；local 模式无此依赖，但不提供跨进程命名对象语义
 - 不支持安全属性（SECURITY_ATTRIBUTES）
 - 部分高级特性未实现（如互斥量的 abandoning 状态）
 
 **未来改进方向**：
-- 使用 POSIX 共享内存替代文件系统 FIFO
+- 为 local 模式提供可选的匿名对象/命名对象切换（当前按构建期决定，见《swinx-命名句柄表说明》§3.2）
 - 实现完整的安全描述符支持
 - 添加性能监控和调试工具
 - 支持更多 Windows 内核对象类型（Job Object, IO Completion Port 等）

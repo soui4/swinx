@@ -759,8 +759,8 @@
 | `VirtualProtect` | 实现 | src/platform/*/sysapi.cpp |  |
 | `VirtualQuery` | 实现 | src/platform/*/sysapi.cpp |  |
 | `VkKeyScanA` | 实现 | src/platform/*/msgpump.cpp |  |
-| `WaitForMultipleObjects` | 实现 | src/platform/*/sysobjs.cpp 等 2 处 |  |
-| `WaitForSingleObject` | 实现 | src/platform/*/sysobjs.cpp 等 2 处 |  |
+| `WaitForMultipleObjects` | 实现 | src/platform/*/sysobjs.cpp 等 2 处 | WAIT_ABANDONED_0 的处置同 WaitForSingleObject（先做一次零时延探测让"已就绪对象优先于后面下标上的遗弃对象"，符合 Win32 按索引扫描的顺序）；fWaitAll=TRUE 遇到遗弃只返回 WAIT_ABANDONED_0，不会像 Windows 那样把其余对象一并收归己有 |
+| `WaitForSingleObject` | 实现 | src/platform/*/sysobjs.cpp 等 2 处 | 互斥量的 WAIT_ABANDONED 由探活实现（持有者线程退出未 ReleaseMutex）：等待**已被占用**的互斥量时 select 超时被压到 50ms 一片，每片醒来查一次持有者是否还在，所以最坏晚 50ms 发现遗弃；空闲互斥量有 token，不进入这条路径。同进程查线程存活表（pthread_key 退出回调），跨进程查 `kill(pid,0)` 再补 `/proc/<pid>/stat` 的 zombie 判定（Linux）；其它对象类型完全不受影响 |
 | `WaitForSingleObjectEx` | 实现 | src/platform/*/sysobjs.cpp |  |
 | `WaitMessage` | 实现 | src/platform/*/msgpump.cpp |  |
 | `WideCharToMultiByte` | 实现 | src/platform/*/codepage.cpp |  |
