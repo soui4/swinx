@@ -115,6 +115,11 @@ static LONG FcWeightToWin(int weight)
     return FW_BLACK;
 }
 
+/* 把 UTF-8 家族名转进 LF_FACESIZE 级别的定长 WCHAR 缓冲。
+ * fontconfig 里存在比 LF_FACESIZE-1 更长的家族名（如
+ * "Noto Sans Tifinagh Agraw Imazighen"）；Win32 对超长面名的做法是截断后
+ * 照常枚举，不能因为放不下就少报一个面 —— A 版入口一直按截断处理，两边
+ * 报出的面数必须一致。 */
 static bool Utf8ToWide(const char *src, wchar_t *dst, int cchDst)
 {
     if (!src || !dst || cchDst <= 0)
@@ -122,7 +127,18 @@ static bool Utf8ToWide(const char *src, wchar_t *dst, int cchDst)
     dst[0] = 0;
     if (!src[0])
         return true;
-    return MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, cchDst) > 0;
+    int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, nullptr, 0);
+    if (n <= 0)
+        return false;
+    std::vector<wchar_t> buf((size_t)n, 0);
+    if (MultiByteToWideChar(CP_UTF8, 0, src, -1, &buf[0], n) <= 0)
+        return false;
+    size_t cch = (size_t)n - 1; // 不含 NUL
+    if (cch > (size_t)cchDst - 1)
+        cch = (size_t)cchDst - 1;
+    memcpy(dst, &buf[0], cch * sizeof(wchar_t));
+    dst[cch] = 0;
+    return true;
 }
 
 static std::wstring Utf8ToWideStr(const std::string &src)
