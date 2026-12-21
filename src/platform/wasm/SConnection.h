@@ -114,6 +114,13 @@ public:
     BOOL IsWindow(HWND hWnd) const;
     void SetWindowPos(HWND hWnd, int x, int y) const;
     void SetWindowSize(HWND hWnd, int cx, int cy) const;
+
+    // 窗口几何策略：默认位置按缓存短路、尺寸原样下发（见 wnd.cpp WM_WINDOWPOSCHANGED）。
+    bool NeedApplyWindowPos(HWND, int x, int y, const RECT &rc) const
+    { return x != rc.left || y != rc.top; }
+    // 尺寸未变则不下发到原生窗口（缓存可信），等价于原 wnd.cpp 的公共短路。
+    bool NeedApplyWindowSize(HWND, int &cx, int &cy, const RECT &rc) const
+    { return cx != rc.right - rc.left || cy != rc.bottom - rc.top; }
     BOOL MoveWindow(HWND hWnd, int x, int y, int cx, int cy) const;
     BOOL GetCursorPos(LPPOINT ppt) const;
     int GetDpi(BOOL bx) const;

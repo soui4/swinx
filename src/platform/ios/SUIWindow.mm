@@ -437,6 +437,7 @@ static void swinx_cgDataProviderRelease(void *info, const void *data, size_t siz
         return;
     UITouch *touch = [touches anyObject];
     CGPoint pt = [touch locationInView:self];
+    [self updateCursorPos:pt];
     // 双击检测（当未启用手势自动双击时）
     NSTimeInterval now = event.timestamp;
     if(self.bAutoDblClick && (now - self.lastTapTime) < [self doubleClickInterval]){
@@ -453,6 +454,7 @@ static void swinx_cgDataProviderRelease(void *info, const void *data, size_t siz
         return;
     UITouch *touch = [touches anyObject];
     CGPoint pt = [touch locationInView:self];
+    [self updateCursorPos:pt];
     self.listener->OnNsEvent(m_hWnd, WM_LBUTTONUP, 0, [self makeLParamFromPoint:pt]);
 }
 
@@ -463,6 +465,7 @@ static void swinx_cgDataProviderRelease(void *info, const void *data, size_t siz
 - (void)onDoubleTap:(UITapGestureRecognizer *)recognizer{
     if(recognizer.state == UIGestureRecognizerStateEnded){
         CGPoint pt = [recognizer locationInView:self];
+        [self updateCursorPos:pt];
         self.listener->OnNsEvent(m_hWnd, WM_LBUTTONDBLCLK, MK_LBUTTON, [self makeLParamFromPoint:pt]);
     }
 }
@@ -974,6 +977,10 @@ HWND createUiWindow(HWND hParent, DWORD dwStyle,DWORD dwExStyle, BOOL bAutoDblCl
 {
     SLOG_STMI()<<"createUiWindow enter, hParent="<<hParent<<" dwStyle=0x"<<std::hex<<dwStyle<<" dwExStyle=0x"<<dwExStyle<<" x="<<std::dec<<x<<" y="<<y<<" cx="<<cx<<" cy="<<cy;
     @autoreleasepool {
+        // 0×0 窗口没有有效绘制表面，wrap-content 自适应链断在起点（与 Cocoa
+        // createNsWindow / X11 create window 同一策略）：统一给一个 1×1 起点。
+        if (cx < 1) cx = 1;
+        if (cy < 1) cy = 1;
         CGRect rect = CGRectMake(x, y, cx, cy);
         if(!(dwStyle&WS_CHILD))
             hParent=0;
@@ -1731,6 +1738,12 @@ extern "C" void* getAppleHostWindow(HWND hWnd){
     if(GetWindowLongPtr(hWnd,GWL_STYLE) & WS_CHILD)
 		hWnd = GetAncestor(hWnd,GA_ROOT);
     SUIView *root = getUiView(hWnd);
+    if(!root)
+        return nullptr;
+    // 保持首次显示时延迟创建 UIWindow 的原有流程；外部集成在显示前查询时
+    // 按需补建，使创建 HWND 后即可拿到原生窗口，又不影响原有显示逻辑。
+    if(!root.hostWindow)
+        createUIWindow(root);
     if(!root.hostWindow)
         return nullptr;
     return (__bridge void*)root.hostWindow;

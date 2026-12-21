@@ -148,6 +148,13 @@ class SConnection {
 
     void SetWindowPos(HWND hWnd,int x,int y) const;
     void SetWindowSize(HWND hWnd,int cx,int cy) const;
+
+    // 窗口几何策略：默认位置按缓存短路、尺寸原样下发（见 wnd.cpp WM_WINDOWPOSCHANGED）。
+    bool NeedApplyWindowPos(HWND, int x, int y, const RECT &rc) const
+    { return x != rc.left || y != rc.top; }
+    // 尺寸未变则不下发到原生窗口（缓存可信），等价于原 wnd.cpp 的公共短路。
+    bool NeedApplyWindowSize(HWND, int &cx, int &cy, const RECT &rc) const
+    { return cx != rc.right - rc.left || cy != rc.bottom - rc.top; }
     
     BOOL MoveWindow(HWND hWnd, int x, int y, int cx, int cy) const;
 
@@ -371,6 +378,14 @@ public:
 
     bool pushEvent(xcb_generic_event_t *e);
 
+    // m_mutex4Msg must be held by the caller. When a window moves, shift the
+    // client coordinates of every queued mouse message belonging to it so the
+    // messages stay correct without being re-converted from screen coords at
+    // dispatch time. Called both from ConfigureNotify and from SetWindowPos:
+    // X11 reports the real move asynchronously, which is too late for an
+    // app-driven timer drag that consumes already-queued motion events.
+    void shiftQueuedMouseClientPos(HWND hWnd, int dx, int dy) const;
+
     static void *readProc(void *p);
     void _readProc();
 
@@ -392,7 +407,7 @@ public:
     std::list<xcb_generic_event_t *> m_evtQueue;
 
     mutable CountMutex m_mutex4Msg;
-    std::list<Msg *> m_msgQueue;
+    mutable std::list<Msg *> m_msgQueue;
     xcb_timestamp_t m_tsSelection;
     xcb_timestamp_t m_tsPrevPress[3]={-1u,-1u,-1u};    
     xcb_timestamp_t m_tsDoubleSpan = 400;
@@ -400,8 +415,8 @@ public:
     std::list<Msg *> m_msgStack; // msg stack that are handling
     std::list<CbTask *> m_lstCallbackTask;
 
-    Msg *m_msgPeek;
-    bool m_bMsgNeedFree;
+    mutable Msg *m_msgPeek;
+    mutable bool m_bMsgNeedFree;
     std::thread m_trdEvtReader;
     std::atomic<bool> m_bQuit;
 

@@ -100,6 +100,27 @@ class SConnection : public SConnBase{
 
     void SetWindowPos(HWND hWnd,int x,int y) const;
     void SetWindowSize(HWND hWnd,int cx,int cy) const;
+
+    // 窗口几何策略（wnd.cpp 的 WM_WINDOWPOSCHANGED 无条件调用本接口）。
+    // Cocoa 下 windowDidMove 异步回写缓存 rc，缓存不可靠：位置必须恒下发，
+    // 否则换肤归零后每次定位都被"目标==缓存"短路吞掉。
+    bool NeedApplyWindowPos(HWND, int, int, const RECT &) const { return true; }
+    // 0×0 是"尺寸待重设"信号，不是要真的把 NSWindow 设成 0×0：真实 0×0
+    // 会让 SwinxNSFrameRectForWinContent 的坐标转换失真（窗口被挪到屏幕角落）
+    // 且没有绘制表面，wrap-content 自适应链断在起点、窗口永久不可见。
+    // 对齐 X11/OHOS：把 0×0 clamp 到 1×1 后照常下发，给 SOUI 一个有效起点，
+    // 让 UpdateUI → UpdateLayout → onRootResize → SetWindowPos(desired) 能启动
+    // （与 createNsWindow 的首次创建 clamp 同一策略）。
+    // 上层感知不变：wnd.cpp 无条件派发 WM_SIZE(原始 wndPos=0×0)，SOUI 的
+    // OnSize 忽略 0×0 以保持 wrap-content 语义——平台内部落地与上层感知解耦。
+    // 注意：刻意不做"目标==rc 就短路"。Cocoa 的 windowDidResize 异步回写
+    // wndObj->rc，缓存不可靠，短路会吞掉真实尺寸变化（与 MOVE 分支同类问题）。
+    bool NeedApplyWindowSize(HWND, int &cx, int &cy, const RECT &) const
+    {
+        if (cx < 1) cx = 1;
+        if (cy < 1) cy = 1;
+        return true;
+    }
     
     bool MoveWindow(HWND hWnd, int x, int y, int cx, int cy) const;
 
@@ -259,15 +280,18 @@ public:
       int GetRectDisplayIndex(int x, int y, int w, int h);
       int GetDisplayBounds(int displayIndex, RECT *rect);
       void postMsg(Msg *pMsg);
+      // Mutable so SetWindowPos() const can keep queued mouse coordinates in
+      // sync with the new window origin.
+      void shiftQueuedMouseClientPos(HWND hWnd, int dx, int dy) const;
       void stopEventWaiting();
 
       HWND _GetRoot(HWND hWnd);
       HWND _GetParent(HWND hWnd);
   private:
-      CountMutex m_mutex;
-      std::list<Msg*> m_msgQueue;
-      Msg * m_msgPeek=nullptr;
-      bool m_bMsgNeedFree = false;
+      mutable CountMutex m_mutex;
+      mutable std::list<Msg*> m_msgQueue;
+      mutable Msg * m_msgPeek=nullptr;
+      mutable bool m_bMsgNeedFree = false;
       std::list<TimerInfo> m_lstTimer;
       bool m_bBlockTimer = false;
       uint64_t m_tsLastMsg=-1;
@@ -284,6 +308,9 @@ public:
       HWND m_hFocus = NULL;
       HWND m_hActive = NULL;
       HWND m_hForeground = NULL;
+      // Cocoa 没有原生桌面窗口，GetScreenWindow() 惰性创建并注册到 WndMgr 的
+      // 桌面窗口对象（不创建 NSWindow），覆盖主屏，供 GetDesktopWindow() 使用。
+      mutable _Window *m_desktopWindow = NULL;
       HKL  m_hkl = 0;
       CaretInfo m_caretInfo;
       UINT m_caretBlinkTime = TS_CARET;

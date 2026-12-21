@@ -1,10 +1,9 @@
 {
  "_meta": {
   "decl_total": 1155,
-  "defined_total": 1153,
+  "defined_total": 1154,
   "no_def": [
-   "CreateTextServices",
-   "FlatSB_GetScrollPropPtr"
+   "CreateTextServices"
   ]
  },
  "funcs": {
@@ -17666,6 +17665,28 @@
      "platform/posix/sysapi.cpp",
      "stub",
      "仅返回常量/无操作"
+    ]
+   ]
+  },
+  "GetExitCodeThread": {
+   "headers": [
+    "sysapi.h"
+   ],
+   "files": [
+    "platform/freertos/winobjs.cpp",
+    "platform/posix/sysapi.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "platform/freertos/winobjs.cpp",
+     "impl",
+     ""
+    ],
+    [
+     "platform/posix/sysapi.cpp",
+     "impl",
+     ""
     ]
    ]
   },

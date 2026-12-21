@@ -101,6 +101,20 @@ class SConnection : public SConnBase{
     void SetWindowPos(HWND hWnd,int x,int y) const;
     void SetWindowSize(HWND hWnd,int cx,int cy) const;
 
+    // 窗口几何策略：默认位置按缓存短路、尺寸原样下发（见 wnd.cpp WM_WINDOWPOSCHANGED）。
+    bool NeedApplyWindowPos(HWND, int x, int y, const RECT &rc) const
+    { return x != rc.left || y != rc.top; }
+    // 0×0 是"尺寸待重设"信号，clamp 到 1×1 后照常下发（对齐 X11/OHOS/Cocoa），
+    // 给 UIKit 一个有效绘制表面去启动 wrap-content 自适应链；上层仍经
+    // wnd.cpp 无条件派发的 WM_SIZE(原始 0×0) 感知请求，SOUI 忽略 0×0。
+    // 尺寸未变则短路（iOS 缓存可信）。
+    bool NeedApplyWindowSize(HWND, int &cx, int &cy, const RECT &rc) const
+    {
+        if (cx < 1) cx = 1;
+        if (cy < 1) cy = 1;
+        return cx != rc.right - rc.left || cy != rc.bottom - rc.top;
+    }
+
     bool MoveWindow(HWND hWnd, int x, int y, int cx, int cy) const;
 
     bool GetCursorPos(LPPOINT ppt) const;
@@ -255,15 +269,18 @@ public:
       int GetRectDisplayIndex(int x, int y, int w, int h);
       int GetDisplayBounds(int displayIndex, RECT *rect);
       void postMsg(Msg *pMsg);
+      // Mutable so SetWindowPos() const can keep queued mouse coordinates in
+      // sync with the new window origin.
+      void shiftQueuedMouseClientPos(HWND hWnd, int dx, int dy) const;
       void stopEventWaiting();
 
       HWND _GetRoot(HWND hWnd);
       HWND _GetParent(HWND hWnd);
   private:
-      CountMutex m_mutex;
-      std::list<Msg*> m_msgQueue;
-      Msg * m_msgPeek=nullptr;
-      bool m_bMsgNeedFree = false;
+      mutable CountMutex m_mutex;
+      mutable std::list<Msg*> m_msgQueue;
+      mutable Msg * m_msgPeek=nullptr;
+      mutable bool m_bMsgNeedFree = false;
       std::list<TimerInfo> m_lstTimer;
       bool m_bBlockTimer = false;
       uint64_t m_tsLastMsg=-1;
@@ -280,6 +297,9 @@ public:
       HWND m_hFocus = NULL;
       HWND m_hActive = NULL;
       HWND m_hForeground = NULL;
+      // iOS 没有原生桌面窗口，GetScreenWindow() 惰性创建并注册到 WndMgr 的
+      // 桌面窗口对象（不创建 UIWindow），覆盖主屏，供 GetDesktopWindow() 使用。
+      mutable _Window *m_desktopWindow = NULL;
       HKL  m_hkl = 0;
       CaretInfo m_caretInfo;
       UINT m_caretBlinkTime = TS_CARET;

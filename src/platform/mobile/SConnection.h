@@ -80,6 +80,21 @@ public:
     BOOL IsWindow(HWND hWnd) const;
     void SetWindowPos(HWND hWnd, int x, int y) const;
     void SetWindowSize(HWND hWnd, int cx, int cy) const;
+
+    // 窗口几何策略（wnd.cpp 的 WM_WINDOWPOSCHANGED 无条件调用本接口）。
+    bool NeedApplyWindowPos(HWND, int x, int y, const RECT &rc) const
+    { return x != rc.left || y != rc.top; }
+    // 原生窗口不允许 0x0：这里把尺寸 clamp 到 1x1 后照常下发（等价于原
+    // wnd.cpp 里 __OHOS__ 分支对 wndPos.cx/cy 的原地修改）。
+    bool NeedApplyWindowSize(HWND, int &cx, int &cy, const RECT &rc) const
+    {
+#if defined(__OHOS__)
+        if (cx < 1) cx = 1;
+        if (cy < 1) cy = 1;
+#endif
+        // 尺寸未变则不下发到原生窗口（缓存可信），等价于原 wnd.cpp 的公共短路。
+        return cx != rc.right - rc.left || cy != rc.bottom - rc.top;
+    }
     BOOL MoveWindow(HWND hWnd, int x, int y, int cx, int cy) const;
     BOOL GetCursorPos(LPPOINT ppt) const;
     int GetDpi(BOOL bx) const;

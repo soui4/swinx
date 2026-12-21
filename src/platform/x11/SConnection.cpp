@@ -1126,7 +1126,7 @@ void SConnection::postMsg(HWND hWnd, UINT message, WPARAM wp, LPARAM lp)
     pMsg->message = message;
     pMsg->wParam = wp;
     pMsg->lParam = lp;
-    GetCursorPos(&pMsg->pt);
+    FillPostedMsgPt(pMsg, hWnd);
     postMsg(pMsg);
 }
 
@@ -1146,7 +1146,7 @@ void SConnection::postMsg2(BOOL bWideChar, HWND hWnd, UINT message, WPARAM wp, L
         pMsg->message = message;
         pMsg->wParam = wp;
         pMsg->lParam = lp;
-        GetCursorPos(&pMsg->pt);
+        FillPostedMsgPt(pMsg, hWnd);
         postMsg(pMsg);
     }
     else
@@ -1156,7 +1156,7 @@ void SConnection::postMsg2(BOOL bWideChar, HWND hWnd, UINT message, WPARAM wp, L
         pMsg->orgMsg.wParam = wp;
         pMsg->orgMsg.lParam = lp;
         pMsg->hwnd = hWnd;
-        GetCursorPos(&pMsg->pt);
+        pMsg->pt = ComputePostedMsgPt(message, hWnd, lp);
         postMsg(pMsg);
     }
 }
@@ -2466,6 +2466,17 @@ BOOL SConnection::IsWindow(HWND hWnd) const
 
 void SConnection::SetWindowPos(HWND hWnd, int x, int y) const
 {
+    // App-driven moves (timer drag, snap, skin relocation) must recompute the
+    // client coords of queued mouse messages from MSG::pt immediately. Waiting
+    // for ConfigureNotify is too late: X11 delivers it asynchronously, after
+    // the app has already consumed queued motion events with the old origin.
+    WndObj wndObj = WndMgr::fromHwnd(hWnd);
+    if (wndObj && (x != wndObj->rc.left || y != wndObj->rc.top))
+    {
+        std::unique_lock<CountMutex> lock(m_mutex4Msg);
+        shiftQueuedMouseClientPos(hWnd, x - wndObj->rc.left, y - wndObj->rc.top);
+    }
+
     uint32_t coords[] = { static_cast<uint32_t>(x), static_cast<uint32_t>(y) };
     xcb_configure_window(connection, xcbFromHwnd(hWnd), XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, coords);
     xcb_size_hints_t hints;
@@ -2478,6 +2489,18 @@ void SConnection::SetWindowPos(HWND hWnd, int x, int y) const
 
 void SConnection::SetWindowSize(HWND hWnd, int cx, int cy) const
 {
+    // X11 has no 0x0 windows, but Win32 delivers WM_SIZE(0,0) for them and
+    // SOUI relies on that message being ignored while a wrap-content relayout
+    // is pending. Remember the real request before clamping for ConfigureNotify.
+    WndObj wndObj = WndMgr::fromHwnd(hWnd);
+    if (wndObj)
+    {
+        wndObj->plat.szRequested.cx = cx;
+        wndObj->plat.szRequested.cy = cy;
+        // A new explicit size request gets a fresh retry budget for
+        // rejecting stale fixed-size ConfigureNotify events.
+        wndObj->plat.resizeRejects = 0;
+    }
     if (cx < 1)
         cx = 1;
     if (cy < 1)
@@ -2937,6 +2960,12 @@ static int CALLBACK CbEnumPopupWindow(HWND hwnd, LPARAM lParam){
     return 1;
 }
 
+void SConnection::shiftQueuedMouseClientPos(HWND hWnd, int dx, int dy) const
+{
+    // m_mutex4Msg is held by the caller (ConfigureNotify or SetWindowPos).
+    ShiftQueuedMouseClientCoords(m_msgQueue, m_msgPeek, m_bMsgNeedFree, hWnd, dx, dy);
+}
+
 bool SConnection::pushEvent(xcb_generic_event_t *event)
 {
     uint8_t event_code = event->response_type & 0x7f;
@@ -2981,6 +3010,8 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         pMsg->hwnd = hwndFromXcb(e2->event);
         pMsg->message = WM_MOUSEHOVER;
         pMsg->wParam = 0;
+        pMsg->pt.x = e2->root_x;
+        pMsg->pt.y = e2->root_y;
         pMsg->lParam = MAKELPARAM(e2->event_x, e2->event_y);
         break;
     }
@@ -3106,6 +3137,7 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
     case XCB_CONFIGURE_NOTIFY:
     {
         xcb_configure_notify_event_t *e2 = (xcb_configure_notify_event_t *)event;
+        const int kMaxFixedSizeResizeRetry = 3;
         std::unique_lock<CountMutex> lock(m_mutex4Msg);
         for (auto it = m_msgQueue.begin(); it != m_msgQueue.end(); it++)
         {
@@ -3149,11 +3181,27 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         }
         // GetWindowRect 失败（窗口已不在 WndMgr 且 xcb 几何查询出错）时不会写入 rc，
         // 此时直接比较就是读未初始化值（valgrind: conditional jump ... uninitialised）。
+        WndObj wndObj = WndMgr::fromHwnd(hwndFromXcb(e2->window));
+        const BOOL bFixedSize = wndObj && !(wndObj->dwStyle & WS_THICKFRAME);
+        const int nWantW = wndObj ? wndObj->plat.szRequested.cx : 0;
+        const int nWantH = wndObj ? wndObj->plat.szRequested.cy : 0;
+        // A zero-size Win32 request is represented by X11 as 1x1. Hand the
+        // application back the Win32 size so SOUI's WM_SIZE(0,0) early-out
+        // keeps the pending wrap-content layout intact.
+        int nSizeW = e2->width;
+        int nSizeH = e2->height;
+        if (nWantW <= 0 && nSizeW == 1)
+            nSizeW = 0;
+        if (nWantH <= 0 && nSizeH == 1)
+            nSizeH = 0;
         RECT rc = {};
         if (GetWindowRect(hwndFromXcb(e2->window), &rc))
         {
             if (rc.left != pos.x || rc.top != pos.y)
             {
+                // Rebase queued mouse client coords on the confirmed new
+                // origin using each message's screen-space MSG::pt.
+                shiftQueuedMouseClientPos(hwndFromXcb(e2->window), pos.x - rc.left, pos.y - rc.top);
                 pMsg = new Msg;
                 pMsg->hwnd = hwndFromXcb(e2->window);
                 pMsg->message = WM_MOVE;
@@ -3162,15 +3210,41 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
                 GetCursorPos(&pMsg->pt);
                 m_msgQueue.push_back(pMsg);
             }
-            if (rc.right - rc.left != e2->width || rc.bottom - rc.top != e2->height)
+            if (rc.right - rc.left != nSizeW || rc.bottom - rc.top != nSizeH)
             {
-                pMsg = new Msg;
-                pMsg->hwnd = hwndFromXcb(e2->window);
-                pMsg->message = WM_SIZE;
-                pMsg->wParam = 0;
-                pMsg->lParam = MAKELPARAM(e2->width, e2->height);
-                GetCursorPos(&pMsg->pt);
-                m_msgQueue.push_back(pMsg);
+                /* 固定尺寸宿主（输入法状态栏/候选窗）在换肤时会经历 0x0 -> 目标尺寸
+                 * 的快速连续 Configure。X11 可能把过渡态的 1x1 事件排在最终尺寸之后
+                 * 投递；若照单转成 WM_SIZE，窗口会在已经恢复后再次缩成 1x1。
+                 * 以最后一次 SetWindowSize 为准：不匹配就重新下发目标尺寸并丢弃该事件。
+                 * 重发次数有上限：若 WM/合成器拒绝该尺寸（屏幕更小、平铺 WM 约束等），
+                 * 无限重发会形成 Configure↔configure 死循环；耗尽预算后按实际尺寸
+                 * 派发 WM_SIZE，让应用收到真实几何而不是永远被静默丢弃。 */
+                if (bFixedSize && wndObj && nWantW > 0 && nWantH > 0 &&
+                    (e2->width != nWantW || e2->height != nWantH) &&
+                    wndObj->plat.resizeRejects < kMaxFixedSizeResizeRetry)
+                {
+                    wndObj->plat.resizeRejects++;
+                    uint32_t coords[] = { static_cast<uint32_t>(nWantW), static_cast<uint32_t>(nWantH) };
+                    xcb_configure_window(connection, e2->window,
+                        XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, coords);
+                    xcb_flush(connection);
+                }
+                else
+                {
+                    if (wndObj)
+                        wndObj->plat.resizeRejects = 0;
+                    pMsg = new Msg;
+                    pMsg->hwnd = hwndFromXcb(e2->window);
+                    pMsg->message = WM_SIZE;
+                    pMsg->wParam = 0;
+                    pMsg->lParam = MAKELPARAM(nSizeW, nSizeH);
+                    GetCursorPos(&pMsg->pt);
+                    m_msgQueue.push_back(pMsg);
+                }
+            }
+            else if (wndObj)
+            {
+                wndObj->plat.resizeRejects = 0;
             }
         }
         pMsg = nullptr;
@@ -3302,14 +3376,17 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
             pMsg->hwnd = hwndFromXcb(e2->event);
             WndObj wndObj = WndMgr::fromHwnd(hwndFromXcb(e2->event));
             BOOL bAutoDblClick = wndObj ? wndObj->bAutoDblClick : TRUE;
-            pMsg->pt.x = e2->event_x;
-            pMsg->pt.y = e2->event_y;
+            POINT ptClient = { e2->event_x, e2->event_y };
             if (m_hWndCapture != 0 && hwndFromXcb(e2->event) != m_hWndCapture)
             {
-                MapWindowPoints(hwndFromXcb(e2->event), m_hWndCapture, &pMsg->pt, 1);
+                MapWindowPoints(hwndFromXcb(e2->event), m_hWndCapture, &ptClient, 1);
                 pMsg->hwnd = m_hWndCapture;
             }
-            pMsg->lParam = MAKELPARAM(pMsg->pt.x, pMsg->pt.y);
+            // MSG::pt keeps Win32 screen-coordinate semantics; lParam keeps
+            // client coordinates relative to the (possibly captured) window.
+            pMsg->pt.x = e2->root_x;
+            pMsg->pt.y = e2->root_y;
+            pMsg->lParam = MAKELPARAM(ptClient.x, ptClient.y);
             switch (e2->detail)
             {
             case XCB_BUTTON_INDEX_1: // left button
@@ -3352,9 +3429,11 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
             pMsg->hwnd = hwndFromXcb(e2->event);
             pMsg->message = WM_MOUSEWHEEL;
 
-            pMsg->pt.x = e2->event_x;
-            pMsg->pt.y = e2->event_y;
-            ClientToScreen(pMsg->hwnd, &pMsg->pt);
+            // WM_MOUSEWHEEL reports screen coordinates in both MSG::pt and
+            // lParam (Win32 semantics); use the event's root position directly
+            // so a pending WM_MOVE cannot make us convert with a stale rect.
+            pMsg->pt.x = e2->root_x;
+            pMsg->pt.y = e2->root_y;
             pMsg->lParam = MAKELPARAM(pMsg->pt.x, pMsg->pt.y);
 
             WORD vkFlag = 0;
@@ -3380,14 +3459,15 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         {
             pMsg = new Msg;
             pMsg->hwnd = hwndFromXcb(e2->event);
-            pMsg->pt.x = e2->event_x;
-            pMsg->pt.y = e2->event_y;
+            POINT ptClient = { e2->event_x, e2->event_y };
             if (m_hWndCapture != 0 && hwndFromXcb(e2->event) != m_hWndCapture)
             {
-                MapWindowPoints(hwndFromXcb(e2->event), m_hWndCapture, &pMsg->pt, 1);
+                MapWindowPoints(hwndFromXcb(e2->event), m_hWndCapture, &ptClient, 1);
                 pMsg->hwnd = m_hWndCapture;
             }
-            pMsg->lParam = MAKELPARAM(pMsg->pt.x, pMsg->pt.y);
+            pMsg->pt.x = e2->root_x;
+            pMsg->pt.y = e2->root_y;
+            pMsg->lParam = MAKELPARAM(ptClient.x, ptClient.y);
             uint8_t vk = 0;
             switch (e2->detail)
             {
@@ -3446,6 +3526,8 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         pMsg = new Msg;
         pMsg->hwnd = hWnd;
         pMsg->message = WM_MOUSEMOVE;
+        pMsg->pt.x = e2->root_x;
+        pMsg->pt.y = e2->root_y;
         pMsg->lParam = MAKELPARAM(pt.x, pt.y);
         pMsg->wParam = wp;
         pMsg->time = e2->time;
@@ -3503,7 +3585,19 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
     if (pMsg)
     {
         std::unique_lock<CountMutex> lock(m_mutex4Msg);
-        GetCursorPos(&pMsg->pt);
+        if (IsClientPosMouseMessage(pMsg->message))
+        {
+            // MSG::pt already holds the event's root (screen) position. Derive
+            // lParam from it and the window rect that is current at conversion
+            // time, so queued messages never keep a client origin from before
+            // the window moved. WM_MOUSEWHEEL/HWHEEL keep screen coords in
+            // lParam and are intentionally excluded.
+            RecomputeMouseClientCoord(pMsg, 0, 0);
+        }
+        else if (pMsg->message != WM_MOUSEWHEEL && pMsg->message != WM_MOUSEHWHEEL)
+        {
+            GetCursorPos(&pMsg->pt);
+        }
         m_msgQueue.push_back(pMsg);
     }
     return ret;

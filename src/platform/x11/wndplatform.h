@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 #include <xcb/xcb.h>
+#include <windows.h>
 
 /* 一个窗口的后备画布（backing store）。
  *
@@ -42,6 +43,14 @@ struct WndPlatformData
     WndBackingStore backing; /* 本窗的后备画布，随窗口建立/释放 */
     int minWidth = 0;        /* WM_NORMAL_HINTS 的 PMinSize，取自 WM_GETMINMAXINFO；0 = 未上报 */
     int minHeight = 0;
+    /* 最近一次 SetWindowSize 的原始请求尺寸。X11 窗口最小只能是 1x1，而 Win32
+     * 会把 0x0 作为 WM_SIZE(0,0) 交给应用；ConfigureNotify 落后于连续 resize 时，
+     * 也靠它识别并拒绝过期的过渡尺寸。纯 X11 语义，不进入公共 _Window。 */
+    SIZE szRequested{ 0, 0 };
+    /* 连续重发 SetWindowSize 目标的次数。窗口管理器/合成器可能拒绝该尺寸
+     * （屏幕更小、平铺 WM 约束等），无限重发会形成 Configure ↔ configure
+     * 往复并让应用永远收不到真实尺寸。超过上限后按实际尺寸派发 WM_SIZE。 */
+    int resizeRejects = 0;
 };
 
 #endif // _SWINX_X11_WNDPLATFORM_H_

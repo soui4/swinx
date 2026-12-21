@@ -349,7 +349,7 @@ BOOL InvalidateRect(HWND hWnd, const RECT *lpRect, BOOL bErase)
         lpRect = &rcClient;
     }
     if (IsRectEmpty(lpRect))
-        return FALSE;
+            return FALSE;
     // AddRectToRegion (region.h) accumulates the rect into the dirty region;
     // its exact fast cases (empty dest / single-rect / sweep) avoid a temp
     // region union, and the generic fallback is bit-identical to
@@ -1406,6 +1406,13 @@ static LRESULT CallWindowProcPriv(WNDPROC proc, HWND hWnd, UINT msg, WPARAM wp, 
                     wndObj->bmp = newBmp;
                     if (oldBmp)
                         DeleteObject(oldBmp);
+                    // Resize 重建位图后，窗口 HDC 的 clip 记账(hClipRgn)仍残留
+                    // 上一次客户区尺寸。BeginPaint 用 RGN_AND 把 update region
+                    // 与这份旧 clip 求交，展开时 480∩304=304，新露出的行永不上屏。
+                    // Linux 分支走 DeleteDC+new _SDC 天然把 clip 归零；Apple 分支
+                    // 只换位图，必须显式清掉裁剪区(等价于重置为整个新窗口)，
+                    // 让后续 BeginPaint 从"无裁剪=全集"开始求交。
+                    SelectClipRgn(wndObj->hdc, NULL);
                     RECT rc = wndObj->rc;
                     OffsetRect(&rc, -rc.left, -rc.top);
                     InvalidateRect(hWnd, &rc, TRUE);
@@ -1417,24 +1424,29 @@ static LRESULT CallWindowProcPriv(WNDPROC proc, HWND hWnd, UINT msg, WPARAM wp, 
         {
             wndObj->rc.right = wndObj->rc.left + sz.cx;
             wndObj->rc.bottom = wndObj->rc.top + sz.cy;
-            cairo_surface_t *surface = (cairo_surface_t *)GetGdiObjPtr(wndObj->bmp);
-            surface = wndObj->mConnection->ResizeSurface(surface, hWnd, sz.cx, sz.cy);
-            SetGdiObjPtr(wndObj->bmp, surface);
-            /* DC 的 cairo 目标和裁剪基线都钉在旧表面上：表面在同一 HBITMAP
-             * 内被换掉后，SelectObject 遇到相同 bmp 会当作 no-op（gdi.cpp
-             * OBJ_BITMAP 分支），cairo 依旧写入已被孤立的旧表面——wasm 弹出窗
-             * (100x100 创建 -> MoveWindow 到最终尺寸)  resize 后所有绘制全部
-             * 丢失，上屏画布恒为全零（黑块）。重建 DC 回到 InitWndDC 的初始
-             * 状态：cairo 指向新表面、clip = 新表面全域。 */
-            if (wndObj->hdc && wndObj->hdc->nSave == 0)
+            // Win32 zero-size resize has no paintable surface; SOUI ignores
+            // WM_SIZE(0,0) while a wrap-content relayout is pending.
+            if (sz.cx > 0 && sz.cy > 0)
             {
-                DeleteDC(wndObj->hdc);
-                wndObj->hdc = new _SDC(hWnd);
-                SelectObject(wndObj->hdc, wndObj->bmp);
+                cairo_surface_t *surface = (cairo_surface_t *)GetGdiObjPtr(wndObj->bmp);
+                surface = wndObj->mConnection->ResizeSurface(surface, hWnd, sz.cx, sz.cy);
+                SetGdiObjPtr(wndObj->bmp, surface);
+                /* DC 的 cairo 目标和裁剪基线都钉在旧表面上：表面在同一 HBITMAP
+                 * 内被换掉后，SelectObject 遇到相同 bmp 会当作 no-op（gdi.cpp
+                 * OBJ_BITMAP 分支），cairo 依旧写入已被孤立的旧表面——wasm 弹出窗
+                 * (100x100 创建 -> MoveWindow 到最终尺寸)  resize 后所有绘制全部
+                 * 丢失，上屏画布恒为全零（黑块）。重建 DC 回到 InitWndDC 的初始
+                 * 状态：cairo 指向新表面、clip = 新表面全域。 */
+                if (wndObj->hdc && wndObj->hdc->nSave == 0)
+                {
+                    DeleteDC(wndObj->hdc);
+                    wndObj->hdc = new _SDC(hWnd);
+                    SelectObject(wndObj->hdc, wndObj->bmp);
+                }
+                RECT rc = wndObj->rc;
+                OffsetRect(&rc, -rc.left, -rc.top);
+                InvalidateRect(hWnd, &rc, TRUE);
             }
-            RECT rc = wndObj->rc;
-            OffsetRect(&rc, -rc.left, -rc.top);
-            InvalidateRect(hWnd, &rc, TRUE);
         }
 #endif
         wndObj->nSizing++;
@@ -1514,8 +1526,16 @@ static LRESULT CallWindowProcPriv(WNDPROC proc, HWND hWnd, UINT msg, WPARAM wp, 
     }
     else if (msg == WM_DESTROY)
     {
-        // auto destroy all popup that owned by this
+        // EnumWindows walks every top-level window of the process, and both the
+        // enumeration itself (IsApplicationWindow) and Enum4DestroyOwned (via
+        // GetParent) lock each window it visits.  CallWindowProcPriv still owns
+        // wndObj's lock here, so two UI threads destroying their own windows
+        // would each hold their own lock and wait for the other's -- ABBA.
+        // Release our lock for the cross-window walk, then restore it before
+        // touching wndObj again.
+        LONG cEnumLock = wndObj->FreeLock();
         EnumWindows(Enum4DestroyOwned, (LPARAM)hWnd);
+        wndObj->RestoreLock(cEnumLock);
         // auto destory all children
         HWND hChild = GetWindow(hWnd, GW_CHILDLAST);
         while (hChild)
@@ -3346,25 +3366,21 @@ LRESULT DefWindowProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
         RECT &rc = wndObj->rc;
         if (!(wndPos.flags & SWP_NOMOVE))
         {
-            if ((wndPos.x != rc.left || wndPos.y != rc.top))
-            {
+            // 位置/尺寸策略下沉到平台层（各平台 SConnection）：
+            // Cocoa 的 windowDidMove 异步回写缓存不可靠，位置恒下发；其它平台缓存可信可短路。
+            if (wndObj->mConnection->NeedApplyWindowPos(hWnd, wndPos.x, wndPos.y, rc))
                 wndObj->mConnection->SetWindowPos(hWnd, wndPos.x, wndPos.y);
-            }
             SendMessage(hWnd, WM_MOVE, 0, MAKELPARAM(wndPos.x, wndPos.y));
         }
         if (!(wndPos.flags & SWP_NOSIZE))
         {
-#if defined(__OHOS__)
-            if (wndPos.cx < 1)
-                wndPos.cx = 1;
-            if (wndPos.cy < 1)
-                wndPos.cy = 1;
-#endif
-            if ((wndPos.cx != rc.right - rc.left || wndPos.cy != rc.bottom - rc.top))
+            int cx = wndPos.cx, cy = wndPos.cy;
+            // 平台可规范化尺寸（OHOS 的 0x0 clamp 到 1x1）或整体拦截（Cocoa 的 0x0）。
+            if (wndObj->mConnection->NeedApplyWindowSize(hWnd, cx, cy, rc))
             {
-                wndObj->mConnection->SetWindowSize(hWnd, wndPos.cx, wndPos.cy);
+                wndObj->mConnection->SetWindowSize(hWnd, cx, cy);
             }
-            SendMessage(hWnd, WM_SIZE, 0, MAKELPARAM(wndPos.cx, wndPos.cy));
+            SendMessage(hWnd, WM_SIZE, 0, MAKELPARAM(wndPos.cx,wndPos.cy));
         }
         if (!(wndPos.flags & SWP_NOZORDER))
         {

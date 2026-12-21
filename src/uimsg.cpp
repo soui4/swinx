@@ -123,3 +123,145 @@ DragEnterData::~DragEnterData()
     }
 }
 #endif // defined(__linux__) && !defined(__OHOS__) && !defined(__ANDROID__) && !SFR_PLATFORM
+
+
+bool IsClientPosMouseMessage(UINT message)
+{
+    switch (message)
+    {
+    case WM_MOUSEMOVE:
+    case WM_MOUSEHOVER:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+    case WM_XBUTTONDBLCLK:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsMouseMessage(UINT message)
+{
+    return IsClientPosMouseMessage(message) ||
+           message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL ||
+           message == WM_MOUSELEAVE;
+}
+
+// GetParent() also reports the owner of a top-level window. An owned popup
+// does not move with its owner, so only real child chains are followed.
+bool IsWindowOrDescendant(HWND hWnd, HWND hAncestor)
+{
+    if (!hWnd || !hAncestor)
+        return false;
+    for (HWND h = hWnd; h; )
+    {
+        if (h == hAncestor)
+            return true;
+        if (!(GetWindowLongPtrA(h, GWL_STYLE) & WS_CHILD))
+            break;
+        h = GetParent(h);
+    }
+    return false;
+}
+
+// MSG::pt is the canonical screen coordinate of a mouse message. Recompute the
+// client coordinate in lParam from it whenever the target window moves, so an
+// application that computes `window + (client - clickClient)` stays equivalent
+// to `pointerScreen + grabOffset` and never accumulates drift.
+//
+// dx/dy are the origin delta of the window that moved; pass 0 when the cached
+// window rect is already current (e.g. while converting a raw platform event).
+void RecomputeMouseClientCoord(Msg *msg, int dx, int dy)
+{
+    if (!msg || !IsClientPosMouseMessage(msg->message))
+        return;
+    RECT rc = {};
+    if (!GetWindowRect(msg->hwnd, &rc))
+        return;
+    msg->lParam = MAKELPARAM(msg->pt.x - (rc.left + dx),
+                             msg->pt.y - (rc.top + dy));
+}
+
+POINT ComputePostedMsgPt(UINT message, HWND hWnd, LPARAM lp)
+{
+    POINT pt = { 0, 0 };
+    if (IsClientPosMouseMessage(message))
+    {
+        pt.x = GET_X_LPARAM(lp);
+        pt.y = GET_Y_LPARAM(lp);
+        if (!hWnd || !ClientToScreen(hWnd, &pt))
+            GetCursorPos(&pt);
+    }
+    else if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL)
+    {
+        pt.x = GET_X_LPARAM(lp);
+        pt.y = GET_Y_LPARAM(lp);
+    }
+    else if (message == WM_MOUSELEAVE)
+    {
+        GetCursorPos(&pt);
+    }
+    return pt;
+}
+
+void FillPostedMsgPt(Msg *msg, HWND hWnd)
+{
+    if (!msg)
+        return;
+    msg->pt = ComputePostedMsgPt(msg->message, hWnd, msg->lParam);
+}
+
+void ShiftQueuedMouseClientCoords(std::list<Msg *> &queue, Msg *peek,
+                                         bool peekOwned, HWND hWnd, int dx, int dy)
+{
+    if (!hWnd)
+        return;
+    if (queue.empty() && (!peekOwned || !peek))
+        return;
+
+    // Only client-coordinate mouse messages need lParam recomputed; skip all
+    // other queued messages before touching WndMgr. Consecutive messages
+    // usually target the same window, so cache the last window's descendant
+    // test and rect: GetWindowRect walks the parent chain under window locks,
+    // which made dragging with a long queue costly.
+    HWND hCached = NULL;
+    bool bIsDesc = false;
+    bool bHasRect = false;
+    RECT rcCached = { 0, 0, 0, 0 };
+
+    auto shiftOne = [&](Msg *msg) {
+        if (!msg || !IsClientPosMouseMessage(msg->message))
+            return;
+        if (msg->hwnd != hCached)
+        {
+            hCached = msg->hwnd;
+            bIsDesc = IsWindowOrDescendant(msg->hwnd, hWnd);
+            bHasRect = false;
+            if (bIsDesc)
+            {
+                rcCached = RECT{ 0, 0, 0, 0 };
+                bHasRect = GetWindowRect(msg->hwnd, &rcCached) != FALSE;
+            }
+        }
+        if (!bIsDesc || !bHasRect)
+            return;
+        msg->lParam = MAKELPARAM(msg->pt.x - (rcCached.left + dx),
+                                 msg->pt.y - (rcCached.top + dy));
+    };
+
+    for (Msg *msg : queue)
+        shiftOne(msg);
+    // With PM_NOREMOVE the peeked message is still in the queue; with
+    // PM_REMOVE it is owned by the peek slot only.
+    if (peek && peekOwned)
+        shiftOne(peek);
+}

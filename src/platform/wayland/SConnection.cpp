@@ -2059,8 +2059,10 @@ void SConnection::postMsg(HWND hWnd, UINT message, WPARAM wp, LPARAM lp)
     msg->wParam = wp;
     msg->lParam = lp;
     msg->time = GetTickCount();
-    msg->pt.x = 0;
-    msg->pt.y = 0;
+    // Wayland pointer events carry surface-local coordinates; ComputePostedMsgPt
+    // maps client lParam through ClientToScreen and keeps wheel lParam as
+    // screen coordinates, matching the Win32 MSG::pt contract.
+    FillPostedMsgPt(msg, hWnd);
     postMsg(msg);
 }
 
@@ -2105,8 +2107,7 @@ void SConnection::postMsg2(BOOL, HWND hWnd, UINT message, WPARAM wp, LPARAM lp, 
     msg->wParam = wp;
     msg->lParam = lp;
     msg->time = GetTickCount();
-    msg->pt.x = 0;
-    msg->pt.y = 0;
+    msg->pt = ComputePostedMsgPt(message, hWnd, lp);
     postMsg(msg);
 }
 
@@ -2366,12 +2367,24 @@ static void wlWarnToplevelPlacement(HWND hWnd, int x, int y)
             hWnd, x, y);
 }
 
+void SConnection::shiftQueuedMouseClientPos(HWND hWnd, int dx, int dy) const
+{
+    std::unique_lock<CountMutex> lock(m_mutex);
+    ShiftQueuedMouseClientCoords(m_msgQueue, m_msgPeek, m_bMsgNeedFree, hWnd, dx, dy);
+}
+
 void SConnection::SetWindowPos(HWND hWnd, int x, int y) const
 {
+    WndObj wndObj = WndMgr::fromHwnd(hWnd);
+    /* xdg_toplevel 的位置由合成器独占，rc 原点被归一成 (0,0)，指针事件也是
+     * surface 局部坐标；此时按应用请求的位置平移队列会把本来正确的坐标改坏。
+     * 只有 xdg_popup 这类真正按 (x,y) 落地的窗口才需要同步。 */
+    if (wndObj && !wlIsPositionless(hWnd))
+        shiftQueuedMouseClientPos(hWnd, x - wndObj->rc.left, y - wndObj->rc.top);
+
     // virtual windows: _Window::rc is updated by the core WM_MOVE handler
     // (src/wnd.cpp CallWindowProcPriv); the platform only has to note that the
     // screen layout changed so the next flush recomposes every shell window.
-    WndObj wndObj = WndMgr::fromHwnd(hWnd);
     {
         /* 真正的 xdg 对象可能挂在装饰窗上，先解析出"实际承载位置的 surface" */
         HWND hEff = (wndObj && wndObj->plat.frame) ? wndObj->plat.frame : hWnd;
@@ -3633,7 +3646,17 @@ UINT SConnection::GetCaretBlinkTime() const
 
 void SConnection::GetWorkArea(HMONITOR hMonitor, RECT *prc) const
 {
-    GetMonitorWorkRect(hMonitor, prc);
+    if (!prc)
+        return;
+    if (!GetMonitorWorkRect(hMonitor, prc))
+    {
+        // Output not announced yet or hot-unplugged: never leave prc untouched,
+        // callers (SPI_GETWORKAREA) may pass an uninitialised RECT.
+        prc->left = 0;
+        prc->top = 0;
+        prc->right = m_screenW;
+        prc->bottom = m_screenH;
+    }
 }
 
 SClipboard *SConnection::getClipboard()
@@ -4314,15 +4337,28 @@ static void SwinxWlEventThunk(const SwinxWlEvent *ev)
         break;
     }
     case SWINX_WL_EVT_AXIS:
+    {
+        if (!ev->a && !ev->b)
+            break;
+        /* Wayland axis events carry surface-local coordinates, while Win32
+         * WM_MOUSEWHEEL/WM_MOUSEHWHEEL report screen coordinates in both
+         * lParam and MSG::pt (ComputePostedMsgPt relies on that). Convert
+         * here like the X11/Cocoa producers; otherwise a window with a
+         * non-zero rc origin (popup / CSD) scrolls at the wrong point. */
+        normalizeWlToplevelOrigin(conn, hWnd);
+        POINT pt = { ev->c, ev->d };
+        ClientToScreen(hWnd, &pt);
+        LPARAM lParam = MAKELPARAM(pt.x, pt.y);
         if (ev->a)
             conn->postMsg(hWnd, WM_MOUSEHWHEEL,
                           MAKEWPARAM(0, (WORD)(short)(ev->a > 0 ? 120 : -120)),
-                          MAKELPARAM(ev->c, ev->d));
+                          lParam);
         if (ev->b)
             conn->postMsg(hWnd, WM_MOUSEWHEEL,
                           MAKEWPARAM(0, (WORD)(short)(ev->b > 0 ? 120 : -120)),
-                          MAKELPARAM(ev->c, ev->d));
+                          lParam);
         break;
+    }
     case SWINX_WL_EVT_KEY:
     {
         UINT vk = wlScancodeToVk(ev->a);

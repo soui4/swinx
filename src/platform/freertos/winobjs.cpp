@@ -93,7 +93,7 @@ struct ThreadObj
     swinx_fr::sem_handle joinSem;   // given once when the thread proc returns
     volatile int suspendCount;
     bool done;
-    DWORD exitCode;
+    volatile DWORD exitCode;
     LPTHREAD_START_ROUTINE start;
     LPVOID param;
 };
@@ -301,6 +301,7 @@ void thread_trampoline(void *p)
 {
     ThreadObj *t = static_cast<ThreadObj *>(p);
     t->exitCode = t->start(t->param);
+    // 先写退出码再置 done：句柄一旦进入 signaled 状态，查询结果就必须可用。
     t->done = true;
     swinx_fr::sem_give(t->joinSem);
     // A FreeRTOS task function MUST NOT return.
@@ -624,6 +625,29 @@ HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES, SIZE_T dwStackSize, LPTHREAD_S
     if (dwCreationFlags & CREATE_SUSPENDED)
         SuspendThread(h);
     return h;
+}
+
+BOOL WINAPI GetExitCodeThread(HANDLE h, LPDWORD lpExitCode)
+{
+    if (!lpExitCode)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // 同 Win32：伪句柄代表调用线程自身，查询时该线程仍在运行。
+    if (h == GetCurrentThread())
+    {
+        *lpExitCode = STILL_ACTIVE;
+        return TRUE;
+    }
+    ThreadObj *t = static_cast<ThreadObj *>(obj_of(h, kThread));
+    if (!t)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    *lpExitCode = t->done ? t->exitCode : STILL_ACTIVE;
+    return TRUE;
 }
 
 DWORD WINAPI SuspendThread(HANDLE h)

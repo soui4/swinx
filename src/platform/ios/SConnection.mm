@@ -186,6 +186,10 @@ SConnection::~SConnection() {
         CFRelease((CFRunLoopSourceRef)m_wakeSource);
         m_wakeSource = nullptr;
     }
+    if (m_desktopWindow) {
+        WndMgr::freeWindow((HWND)(void *)m_desktopWindow);
+        m_desktopWindow = NULL;
+    }
     swinx::shutdown();
 }
 
@@ -357,6 +361,11 @@ void SConnection::postMsg(Msg *pMsg) {
     std::unique_lock<CountMutex> lock(m_mutex);
     m_msgQueue.push_back(pMsg);
     stopEventWaiting();
+}
+
+void SConnection::shiftQueuedMouseClientPos(HWND hWnd, int dx, int dy) const {
+    std::unique_lock<CountMutex> lock(m_mutex);
+    ShiftQueuedMouseClientCoords(m_msgQueue, m_msgPeek, m_bMsgNeedFree, hWnd, dx, dy);
 }
 
 void SConnection::stopEventWaiting() {
@@ -615,17 +624,24 @@ bool SConnection::getMsg(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFi
 }
 
 void SConnection::postMsg(HWND hWnd, UINT message, WPARAM wp, LPARAM lp) {
+    // Compute MSG::pt before taking m_mutex: ComputePostedMsgPt ->
+    // ClientToScreen locks the target window, while PostMessageA holds that
+    // window lock and then takes m_mutex. Taking m_mutex first would create
+    // the reverse queue -> window lock edge (ABBA).
+    POINT pt = ComputePostedMsgPt(message, hWnd, lp);
     std::unique_lock<CountMutex> lock(m_mutex);
     Msg *pMsg = new Msg;
     pMsg->hwnd = hWnd;
     pMsg->message = message;
     pMsg->wParam = wp;
     pMsg->lParam = lp;
+    pMsg->pt = pt;
     m_msgQueue.push_back(pMsg);
     stopEventWaiting();
 }
 
 void SConnection::postMsg2(bool bWideChar, HWND hWnd, UINT message, WPARAM wp, LPARAM lp, MsgReply *reply) {
+    POINT pt = ComputePostedMsgPt(message, hWnd, lp);
     std::unique_lock<CountMutex> lock(m_mutex);
     if (!bWideChar) {
         Msg *pMsg = new Msg(reply);
@@ -633,7 +649,7 @@ void SConnection::postMsg2(bool bWideChar, HWND hWnd, UINT message, WPARAM wp, L
         pMsg->message = message;
         pMsg->wParam = wp;
         pMsg->lParam = lp;
-        GetCursorPos(&pMsg->pt);
+        pMsg->pt = pt;
         postMsg(pMsg);
     } else {
         MsgW2A *pMsg = new MsgW2A(reply);
@@ -641,7 +657,7 @@ void SConnection::postMsg2(bool bWideChar, HWND hWnd, UINT message, WPARAM wp, L
         pMsg->orgMsg.wParam = wp;
         pMsg->orgMsg.lParam = lp;
         pMsg->hwnd = hWnd;
-        GetCursorPos(&pMsg->pt);
+        pMsg->pt = pt;
         postMsg(pMsg);
     }
 }
@@ -803,6 +819,9 @@ bool SConnection::IsWindow(HWND hWnd) const {
 void SConnection::SetWindowPos(HWND hWnd, int x, int y) const {
     if (!IsWindow(hWnd))
         return;
+    WndObj wndObj = WndMgr::fromHwnd(hWnd);
+    if (wndObj)
+        shiftQueuedMouseClientPos(hWnd, x - wndObj->rc.left, y - wndObj->rc.top);
     setUiWindowPos(hWnd, x, y);
 }
 
@@ -1131,7 +1150,36 @@ int SConnection::GetScreenHeight(HMONITOR hMonitor) const {
 }
 
 HWND SConnection::GetScreenWindow() const {
-    return NULL;
+    RECT rc = { 0, 0, 0, 0 };
+    HMONITOR mon = GetPrimaryMonitor();
+    if (!mon || !GetMonitorRect(mon, &rc)) {
+        rc.left = 0;
+        rc.top = 0;
+        rc.right = GetSystemMetrics(SM_CXSCREEN);
+        rc.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+    if (!m_desktopWindow) {
+        _Window *wnd = new _Window(0);
+        wnd->tid = GetCurrentThreadId();
+        wnd->mConnection = const_cast<SConnection *>(this);
+        wnd->state = WS_Normal;
+        wnd->dwStyle = WS_POPUP | WS_VISIBLE;
+        wnd->dwExStyle = 0;
+        wnd->hInstance = NULL;
+        wnd->clsAtom = 0;
+        wnd->bAutoDblClick = FALSE;
+        wnd->winproc = DefWindowProcA;
+        wnd->parent = 0;
+        wnd->owner = 0;
+        wnd->rc = rc;
+        HWND hWnd = (HWND)(void *)wnd;
+        WndMgr::insertWindow(hWnd, wnd);
+        m_desktopWindow = wnd;
+    } else {
+        // 屏幕分辨率或方向变化后同步桌面矩形
+        m_desktopWindow->rc = rc;
+    }
+    return (HWND)(void *)m_desktopWindow;
 }
 
 void SConnection::UpdateWindowIcon(HWND hWnd, _Window *wndObj) {
@@ -1204,6 +1252,8 @@ void SConnection::SendSysCommand(HWND hWnd, int nCmd) {
 }
 
 bool SConnection::IsWindowVisible(HWND hWnd) {
+    if (m_desktopWindow && hWnd == (HWND)(void *)m_desktopWindow)
+        return true;
     return isUiWindowVisible(hWnd);
 }
 
@@ -1542,12 +1592,23 @@ void SConnection::OnNsEvent(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPara
         Keyboard::instance().setKeyState(VK_MBUTTON, 0);
         break;
     }
-    //todo:hjx considering replace postMsg with sendMsg
     Msg *pMsg = new Msg;
     pMsg->hwnd = hWnd;
     pMsg->message = message;
     pMsg->wParam = wParam;
     pMsg->lParam = lParam;
+    // Keep MSG::pt on the Win32 screen-coordinate track. iOS touch events
+    // already recorded the physical screen position in m_cursorPos; a later
+    // window move shifts only the client coords in lParam, never pt.
+    if (IsClientPosMouseMessage(message) || message == WM_MOUSELEAVE)
+    {
+        GetCursorPos(&pMsg->pt);
+    }
+    else if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL)
+    {
+        pMsg->pt.x = GET_X_LPARAM(lParam);
+        pMsg->pt.y = GET_Y_LPARAM(lParam);
+    }
     postMsg(pMsg);
 }
 

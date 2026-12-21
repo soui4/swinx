@@ -120,6 +120,13 @@ public:
     BOOL IsWindow(HWND hWnd) const;
     void SetWindowPos(HWND hWnd, int x, int y) const;
     void SetWindowSize(HWND hWnd, int cx, int cy) const;
+
+    // 窗口几何策略：默认位置按缓存短路、尺寸原样下发（见 wnd.cpp WM_WINDOWPOSCHANGED）。
+    bool NeedApplyWindowPos(HWND, int x, int y, const RECT &rc) const
+    { return x != rc.left || y != rc.top; }
+    // 尺寸未变则不下发到原生窗口（缓存可信），等价于原 wnd.cpp 的公共短路。
+    bool NeedApplyWindowSize(HWND, int &cx, int &cy, const RECT &rc) const
+    { return cx != rc.right - rc.left || cy != rc.bottom - rc.top; }
     BOOL MoveWindow(HWND hWnd, int x, int y, int cx, int cy) const;
     BOOL GetCursorPos(LPPOINT ppt) const;
     int GetDpi(BOOL bx) const;
@@ -300,13 +307,16 @@ protected:
     _Window *CreateVirtualWindowObject();
     void updateMsgQueue(DWORD dwTimeout);
     void postMsg(Msg *pMsg);
+    // Window moves also update queued mouse client coordinates. Mutable so the
+    // platform SetWindowPos() const entry point can maintain the queue.
+    void shiftQueuedMouseClientPos(HWND hWnd, int dx, int dy) const;
 
 private:
-    CountMutex m_mutex;
+    mutable CountMutex m_mutex;
     HANDLE m_hQueueEvt;   // auto-reset event: wakes waitMsg() on new message
-    std::list<Msg *> m_msgQueue;
-    Msg *m_msgPeek;
-    bool m_bMsgNeedFree;
+    mutable std::list<Msg *> m_msgQueue;
+    mutable Msg *m_msgPeek;
+    mutable bool m_bMsgNeedFree;
     std::list<Msg *> m_msgStack;
     std::list<CbTask *> m_lstCallbackTask;
     std::list<TimerInfo> m_lstTimer;

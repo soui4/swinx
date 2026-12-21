@@ -2465,6 +2465,19 @@ static NSScreen * getNsScreen(HWND hWnd){
 HWND createNsWindow(HWND hParent, DWORD dwStyle,DWORD dwExStyle, BOOL bAutoDblClick, LPCSTR pszTitle, int x,int y,int cx,int cy, SConnBase *pListener)
 {
     @autoreleasepool {
+    // AppKit 的窗口/视图只能在主线程创建；后台线程直接按 Win32 契约返回 NULL，
+    // 让 CreateWindowEx 立即失败。
+    if(![NSThread isMainThread])
+        return 0;
+    // 对齐 X11 后端的 std::max(cs->cx, 1u)（SConnection.cpp 的 create window）：
+    // X11 不允许 0x0 原生窗口，会给一个 1x1 起点；Cocoa 此前严格按 0x0 创建。
+    // wrap-content 窗口（状态栏/候选窗）的自适应尺寸依赖 paint/WM_SIZE →
+    // SRootWindow::UpdateLayout → onRootResize → SetWindowPos(desired) 这条链，
+    // 0x0 窗口没有有效绘制表面也没有 resize 事件，链断在起点，窗口永久 0x0 不可见。
+    // 给一个最小 1x1 起点后，SOUI 的测量与 relayout 能正常启动，随后按
+    // desired size 撑到真实尺寸；业务层不必再做平台补偿。
+    if (cx < 1) cx = 1;
+    if (cy < 1) cy = 1;
 	NSRect rect = NSMakeRect(x, y, cx, cy);
     if(!(dwStyle&WS_CHILD))
         hParent=0;
@@ -2486,6 +2499,51 @@ static BOOL IsRootView(SNsWindow *pView){
     }
 }
 
+// 顶层置顶窗口（WS_EX_TOPMOST / SetWindowPos(HWND_TOPMOST)）在 Cocoa 下必须
+// 放到浮动层级，才能像 Win32 一样盖住其它应用的普通窗口。对可交互的普通
+// 窗口还要加入所有 Space 并允许作为全屏辅助窗口显示，否则当前应用处于全屏
+// Space 时输入法弹出的设置/数据管理窗口会被完全挡在后面；状态栏/候选窗等
+// NOACTIVATE 面板保持原有行为，只调整层级。清除置顶时恢复为普通层级。
+static void setNsHostWindowTopmost(NSWindow *host, BOOL bTopmost, BOOL bJoinAllSpaces){
+    if(!host)
+        return;
+    NSWindowCollectionBehavior behavior = [host collectionBehavior];
+    if(bTopmost){
+        if(bJoinAllSpaces){
+            behavior |= NSWindowCollectionBehaviorCanJoinAllSpaces
+                | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        }
+        [host setCollectionBehavior:behavior];
+        [host setLevel:NSFloatingWindowLevel];
+    }else{
+        behavior &= ~(NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary);
+        [host setCollectionBehavior:behavior];
+        [host setLevel:NSNormalWindowLevel];
+    }
+}
+
+// 普通顶层窗口显示时会把 Accessory 宿主激活到前台；关闭/隐藏最后一个可交互
+// 窗口后要把激活状态还给之前的应用，否则宿主会一直占着键盘焦点，用户回到
+// 编辑器后按键全部丢失。状态栏/候选窗/菜单等 NOACTIVATE 面板不算可交互窗口，
+// 它们始终可见也不应阻止宿主失活。
+static void deactivateIfNoInteractiveWindow(NSWindow *closed){
+    if(![NSApp isActive])
+        return;
+    for(NSWindow *w in [NSApp windows]){
+        if(w == closed || ![w isVisible] || ![w canBecomeKeyWindow])
+            continue;
+        NSView *cv = [w contentView];
+        if([cv isKindOfClass:[SNsWindow class]]){
+            SNsWindow *root = (SNsWindow *)cv;
+            if(GetWindowLongPtrA(root->m_hWnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE)
+                continue;
+        }
+        return;
+    }
+    [NSApp deactivate];
+}
+
 // Create the backing NSWindow for a root SNsWindow view if it doesn't exist yet.
 // This mirrors the window-creation branch of showNsWindow(); it is used by
 // getAppleHostWindow() so the NSWindow is available before ShowWindow() is called
@@ -2494,6 +2552,8 @@ static BOOL IsRootView(SNsWindow *pView){
 // does NOT order the window to front / make it key — that is left to showNsWindow().
 static void createNsHostWindow(SNsWindow *nswindow, HWND hWnd){
     if(!nswindow || nswindow.window != nil)
+        return;
+    if(![NSThread isMainThread])
         return;
     if(!IsRootView(nswindow))
         return;
@@ -2546,7 +2606,7 @@ static void createNsHostWindow(SNsWindow *nswindow, HWND hWnd){
         [nswindow enableInactiveMouseTracking];
     }
     if(dwExStyle & WS_EX_TOPMOST){
-        [host setLevel:NSFloatingWindowLevel];
+        setNsHostWindowTopmost(host, TRUE, (dwExStyle & WS_EX_NOACTIVATE) == 0);
     }
     host.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.0];
     if(dwExStyle & WS_EX_COMPOSITED){
@@ -2581,10 +2641,32 @@ extern "C" void* getAppleHostWindow(HWND hWnd){
     if(GetWindowLongPtr(hWnd,GWL_STYLE) & WS_CHILD)
 		hWnd = GetAncestor(hWnd, GA_ROOT);
     SNsWindow *root = getNsWindow(hWnd);
+    if(!root)
+        return nullptr;
+    // 正常窗口仍保持“首次显示时才建宿主 NSWindow”的延迟创建路径；只有外部
+    // 集成在 ShowWindow 之前主动来取原生窗口时，才在这里按需补建，既满足
+    // “创建 HWND 后即可获取 NSWindow”，又不改变既有窗口的位置/显示逻辑。
+    if(root.window == nil)
+        createNsHostWindow(root, hWnd);
     NSWindow *win = root.window;
     if(!win)
         return nullptr;
     return (__bridge void*)win;
+}
+}
+
+/* 返回窗口宿主 NSWindow 的 level；宿主尚未创建时返回 -1。仅用于回归测试，
+ * 供非 ObjC 的 fun_test 核对 WS_EX_TOPMOST / SetWindowPos(HWND_TOPMOST)
+ * 是否真正作用到了原生窗口层级。 */
+extern "C" long swinxAppleGetHostWindowLevel(HWND hWnd)
+{
+@autoreleasepool {
+    if (!IsWindow(hWnd))
+        return -1;
+    SNsWindow *root = getNsWindow(hWnd);
+    if (!root || root.window == nil)
+        return -1;
+    return (long)[root.window level];
 }
 }
 
@@ -2629,7 +2711,10 @@ BOOL showNsWindow(HWND hWnd,int nCmdShow){
     {
         if(bRoot)
         {
-            [nswindow.window orderOut:nil];
+            NSWindow *host = nswindow.window;
+            [host orderOut:nil];
+            if(host)
+                deactivateIfNoInteractiveWindow(host);
         }else{
             [nswindow setHidden:YES];
         }
@@ -2659,6 +2744,10 @@ BOOL showNsWindow(HWND hWnd,int nCmdShow){
                 // （表现为右键状态栏菜单闪一下就消失、状态栏消失约 1 秒再出现）。
                 [nswindow.window orderFrontRegardless];
             }else{
+                // 输入法宿主是 Accessory 后台应用。普通顶层窗口（设置、数据管理、
+                // 消息框等）显示时必须显式激活宿主，否则 makeKeyAndOrderFront 只在
+                // 本进程内部排序，窗口仍会被当前前台应用的窗口盖住。
+                [NSApp activateIgnoringOtherApps:YES];
                 [nswindow.window makeKeyAndOrderFront:nil];
                 [nswindow onActive:TRUE];//force active
             }
@@ -2750,6 +2839,7 @@ void closeNsWindow(HWND hWnd)
         NSWindow *host = bRoot ? pWin.window : nil;
         if(host){
             [host close];
+            deactivateIfNoInteractiveWindow(host);
             SLOG_STMW()<<"hjx closeNsWindow: hWnd="<<hWnd;
         }
         [pWin destroy];
@@ -3062,27 +3152,23 @@ BOOL setNsWindowZorder(HWND hWnd, HWND hWndInsertAfter){
     SNsWindow * nswindow = getNsWindow(hWnd);
     if(!nswindow)
         return FALSE;
-    return TRUE;
-    NSView *root = nswindow;
-    while(root.superview != nil)
-        root = root.superview;
-
-    NSWindow *window = nswindow.window;
-    if(hWndInsertAfter == HWND_TOP){
-        [nswindow removeFromSuperview];
-        [root addSubview:nswindow positioned:NSWindowAbove relativeTo:nil];
+    // 置顶/取消置顶映射到 NSWindow 层级。调用可能发生在宿主 NSWindow 创建之前
+    // （例如对话框在 WM_INITDIALOG 中先 SetWindowPos(HWND_TOPMOST) 再显示），
+    // 此时样式已由 SConnection::SetZOrder 写入 dwExStyle，createNsHostWindow
+    // 会按 WS_EX_TOPMOST 设置初始层级。
+    if(hWndInsertAfter == HWND_TOPMOST){
+        if(nswindow.window != nil){
+            DWORD dwExStyle = GetWindowLongPtrA(hWnd, GWL_EXSTYLE);
+            setNsHostWindowTopmost(nswindow.window, TRUE, (dwExStyle & WS_EX_NOACTIVATE) == 0);
+        }
         return TRUE;
     }
-    if(hWndInsertAfter == HWND_BOTTOM){
-        [nswindow removeFromSuperview];
-        [root addSubview:nswindow positioned:NSWindowBelow relativeTo:nil];
+    if(hWndInsertAfter == HWND_NOTOPMOST){
+        if(nswindow.window != nil)
+            setNsHostWindowTopmost(nswindow.window, FALSE, FALSE);
         return TRUE;
     }
-    SNsWindow * nsInsertAfter = getNsWindow(hWndInsertAfter);
-    if(!nsInsertAfter)
-        return FALSE;
-    [nswindow removeFromSuperview];
-    [nsInsertAfter.superview addSubview:nswindow positioned:NSWindowAbove relativeTo:nsInsertAfter];
+    // 其它 Z 序相对关系保持原有实现（当前为无操作）。
     return TRUE;
     }
 }

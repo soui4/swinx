@@ -19,11 +19,11 @@
 | 分级 | 数量 |
 |---|---|
 | 实现 | 1006 |
-| 简单实现 | 92 |
+| 简单实现 | 93 |
 | 部分实现 | 14 |
 | 空实现 / 语义桩 | 41 |
 | 未提供（仅声明） | 2 |
-| **合计（有定义）** | **1153** |
+| **合计（有定义）** | **1154** |
 
 ## 3. 模块分布
 
@@ -31,7 +31,7 @@
 |---|---|---|---|---|
 | 窗口、消息与用户界面（USER32 等价） | 200 | 8 | 0 | 6 |
 | 图形设备接口（GDI32 等价） | 169 | 31 | 2 | 6 |
-| 系统、文件、进程与线程（KERNEL32 等价） | 303 | 18 | 7 | 2 |
+| 系统、文件、进程与线程（KERNEL32 等价） | 303 | 19 | 7 | 2 |
 | COM / OLE（OLE32·OLEAUT32 等价） | 56 | 8 | 0 | 4 |
 | 通用控件、Shell 与公共对话框（COMCTL32·SHELL32·SHLWAPI 等价） | 81 | 18 | 4 | 2 |
 | 多媒体、资源及其它（WINMM·杂项） | 197 | 9 | 1 | 21 |
@@ -790,6 +790,7 @@
 | `DeleteCriticalSection` | 简单实现 | src/platform/*/syncapi.cpp 等 2 处 |  |
 | `ExitThread` | 简单实现 | src/platform/*/sysapi.cpp | 记录线程退出码供 GetExitCodeThread 查询；不支持在任意位置强制终止线程 |
 | `GetACP` | 简单实现 | src/platform/*/codepage.cpp | 恒返回 CP_UTF8，swinx 全线采用 UTF-8 口径 |
+| `GetExitCodeThread` | 简单实现 | src/platform/*/sysapi.cpp 等 2 处 | 返回线程函数已写入的退出码；线程仍在运行时返回 STILL_ACTIVE(259)，GetCurrentThread() 伪句柄按运行中线程处理 |
 | `GetLastError` | 简单实现 | src/platform/*/sysapi.cpp | 以线程局部 errno 模拟 last-error，错误码语义与 Win32 不完全一致 |
 | `GetModuleHandleA` | 简单实现 | src/platform/*/dlfreertos.cpp 等 2 处 |  |
 | `GetVersionExA` | 简单实现 | src/platform/*/sysapi.cpp |  |
@@ -1306,6 +1307,7 @@
 | `SetLastError` | 以线程局部 errno 模拟 last-error，错误码语义与 Win32 不完全一致 |
 | `GetLastError` | 以线程局部 errno 模拟 last-error，错误码语义与 Win32 不完全一致 |
 | `ExitThread` | 记录线程退出码供 GetExitCodeThread 查询；不支持在任意位置强制终止线程 |
+| `GetExitCodeThread` | 返回线程函数已写入的退出码；线程仍在运行时返回 STILL_ACTIVE(259)，GetCurrentThread() 伪句柄按运行中线程处理 |
 | `GetNearestColor` | 无调色板概念，原样返回请求颜色 |
 | `DbgBreakPoint` | 实现为 assert(0) 调试断言 |
 | `CRITICAL_SECTION` 族 | 内部为 `std::recursive_mutex`，支持递归加锁（同 Win32） |
@@ -1320,7 +1322,7 @@
 以下 API 在 `include/*.h` 中有声明，但 swinx **没有符号定义**。SOUI 当前源码未引用它们；若第三方代码引用将产生链接错误。
 
 ```
-CreateTextServices                FlatSB_GetScrollPropPtr         
+CreateTextServices         
 ```
 
 ## 7. 平台注入接口（platform_api.h）

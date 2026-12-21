@@ -183,6 +183,10 @@ SConnection::~SConnection() {
   m_msgQueue.clear();
   DeleteDC(m_deskDC);
   DeleteObject(m_deskBmp);
+  if (m_desktopWindow) {
+    WndMgr::freeWindow((HWND)(void *)m_desktopWindow);
+    m_desktopWindow = NULL;
+  }
   swinx::shutdown();
 }
 
@@ -798,26 +802,35 @@ bool SConnection::getMsg(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFi
 }
 
 void SConnection::postMsg(HWND hWnd, UINT message, WPARAM wp, LPARAM lp) {
+    // Keep MSG::pt on the Win32 screen-coordinate track. Ordinary mouse
+    // messages carry client coords in lParam; wheel events already carry
+    // screen coords. A later window move shifts only lParam.
+    // Compute before m_mutex: ClientToScreen takes the window lock, while
+    // PostMessageA holds that window lock before calling postMsg (ABBA if
+    // m_mutex were taken first).
+    POINT pt = ComputePostedMsgPt(message, hWnd, lp);
     std::unique_lock<CountMutex> lock(m_mutex);
     Msg *pMsg = new Msg;
     pMsg->hwnd = hWnd;
     pMsg->message = message;
     pMsg->wParam = wp;
     pMsg->lParam = lp;
+    pMsg->pt = pt;
     m_msgQueue.push_back(pMsg);
     stopEventWaiting();
 }
 
 void SConnection::postMsg2(bool bWideChar, HWND hWnd, UINT message, WPARAM wp, LPARAM lp, MsgReply *reply) {
-  std::unique_lock<CountMutex> lock(m_mutex);
-   if (!bWideChar)
+    POINT pt = ComputePostedMsgPt(message, hWnd, lp);
+    std::unique_lock<CountMutex> lock(m_mutex);
+    if (!bWideChar)
     {
         Msg *pMsg = new Msg(reply);
         pMsg->hwnd = hWnd;
         pMsg->message = message;
         pMsg->wParam = wp;
         pMsg->lParam = lp;
-        GetCursorPos(&pMsg->pt);
+        pMsg->pt = pt;
         postMsg(pMsg);
     }
     else
@@ -827,7 +840,7 @@ void SConnection::postMsg2(bool bWideChar, HWND hWnd, UINT message, WPARAM wp, L
         pMsg->orgMsg.wParam = wp;
         pMsg->orgMsg.lParam = lp;
         pMsg->hwnd = hWnd;
-        GetCursorPos(&pMsg->pt);
+        pMsg->pt = pt;
         postMsg(pMsg);
     }
 }
@@ -1005,9 +1018,17 @@ bool SConnection::IsWindow(HWND hWnd) const {
     return IsNsWindow(hWnd);
 }
 
+void SConnection::shiftQueuedMouseClientPos(HWND hWnd, int dx, int dy) const {
+    std::unique_lock<CountMutex> lock(m_mutex);
+    ShiftQueuedMouseClientCoords(m_msgQueue, m_msgPeek, m_bMsgNeedFree, hWnd, dx, dy);
+}
+
 void SConnection::SetWindowPos(HWND hWnd, int x, int y) const {
     if (!IsWindow(hWnd))
       return;
+    WndObj wndObj = WndMgr::fromHwnd(hWnd);
+    if (wndObj)
+        shiftQueuedMouseClientPos(hWnd, x - wndObj->rc.left, y - wndObj->rc.top);
     setNsWindowPos(hWnd, x, y);
 }
 
@@ -1663,8 +1684,42 @@ int SConnection::GetScreenHeight(HMONITOR hMonitor) const {
     }
 }
 
+// Cocoa 没有 X11 root window 那样的原生桌面窗口。Win32 的 GetDesktopWindow()
+// 返回覆盖屏幕的可见顶层窗口，调用方（如 SNativeWnd::CenterWindow(
+// GetDesktopWindow())）依赖它的矩形按屏幕居中；返回 NULL 会退化成按 owner
+// 窗口居中。这里只在 Cocoa 平台层维护一个由 WndMgr 管理的桌面窗口对象：
+// 不创建 NSWindow，公共窗口代码与其它平台实现都保持原样。
 HWND SConnection::GetScreenWindow() const {
-    return NULL;
+    RECT rc = { 0, 0, 0, 0 };
+    HMONITOR mon = GetPrimaryMonitor();
+    if (!mon || !GetMonitorRect(mon, &rc)) {
+        rc.left = 0;
+        rc.top = 0;
+        rc.right = GetSystemMetrics(SM_CXSCREEN);
+        rc.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+    if (!m_desktopWindow) {
+        _Window *wnd = new _Window(0);
+        wnd->tid = GetCurrentThreadId();
+        wnd->mConnection = const_cast<SConnection *>(this);
+        wnd->state = WS_Normal;
+        wnd->dwStyle = WS_POPUP | WS_VISIBLE;
+        wnd->dwExStyle = 0;
+        wnd->hInstance = NULL;
+        wnd->clsAtom = 0;
+        wnd->bAutoDblClick = FALSE;
+        wnd->winproc = DefWindowProcA;
+        wnd->parent = 0;
+        wnd->owner = 0;
+        wnd->rc = rc;
+        HWND hWnd = (HWND)(void *)wnd;
+        WndMgr::insertWindow(hWnd, wnd);
+        m_desktopWindow = wnd;
+    } else {
+        // 主屏分辨率或排列变化后同步桌面矩形
+        m_desktopWindow->rc = rc;
+    }
+    return (HWND)(void *)m_desktopWindow;
 }
 
 void SConnection::UpdateWindowIcon(HWND hWnd, _Window *wndObj) {
@@ -1687,6 +1742,15 @@ uint32_t SConnection::GetCmap() const {
 }
 
 void SConnection::SetZOrder(HWND hWnd, _Window *wndObj, HWND hWndInsertAfter) {
+    // 与 Win32/X11 一致：HWND_TOPMOST/HWND_NOTOPMOST 同步更新窗口扩展样式的
+    // WS_EX_TOPMOST 位，宿主 NSWindow 尚未创建时 createNsHostWindow 会据此
+    // 设置初始层级。
+    if (wndObj) {
+        if (hWndInsertAfter == HWND_TOPMOST)
+            wndObj->dwExStyle |= WS_EX_TOPMOST;
+        else if (hWndInsertAfter == HWND_NOTOPMOST)
+            wndObj->dwExStyle &= ~WS_EX_TOPMOST;
+    }
     setNsWindowZorder(hWnd, hWndInsertAfter);
 }
 
@@ -1760,6 +1824,8 @@ void SConnection::SendSysCommand(HWND hWnd, int nCmd) {
 }
 
 bool SConnection::IsWindowVisible(HWND hWnd) {
+    if (m_desktopWindow && hWnd == (HWND)(void *)m_desktopWindow)
+        return true;
     return isNsWindowVisible(hWnd);
 }
 
@@ -2101,12 +2167,7 @@ void SConnection::onTerminate() {
 
 //note, we use postMsg but not sendMsg here. postMsg will fill the msg to msg queue. and stop msg wait right now, which will follow by peekmsg immeadially. therefore, there is no delay for msg handle.
 void SConnection::OnNsEvent(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    Msg *pMsg = new Msg;
-    pMsg->hwnd = hWnd;
-    pMsg->message = message;
-    pMsg->wParam = wParam;
-    pMsg->lParam = lParam;
-    postMsg(pMsg);
+    postMsg(hWnd, message, wParam, lParam);
 }
 
 void SConnection::OnNsActive(HWND hWnd, BOOL bActive) {

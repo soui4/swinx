@@ -47,6 +47,7 @@ OVERRIDES = {
     "WSAGetLastError":   ("simple", "返回线程局部的 WSA 错误码"),
     "WSASetLastError":   ("simple", "写入线程局部的 WSA 错误码"),
     "ExitThread":        ("simple", "记录线程退出码供 GetExitCodeThread 查询；不支持在任意位置强制终止线程"),
+    "GetExitCodeThread": ("simple", "返回线程函数已写入的退出码；线程仍在运行时返回 STILL_ACTIVE(259)，GetCurrentThread() 伪句柄按运行中线程处理"),
     "DbgBreakPoint":     ("simple", "实现为 assert(0) 调试断言"),
     "SetLastError":      ("simple", "以线程局部 errno 模拟 last-error，错误码语义与 Win32 不完全一致"),
     "GetLastError":      ("simple", "以线程局部 errno 模拟 last-error，错误码语义与 Win32 不完全一致"),
@@ -167,8 +168,6 @@ def module_of(headers):
 # 头内 inline 函数体排除、函数式宏调用按 #define 名单跳过），正常不会再出现
 # 宏展开（LOWORD / HIWORD / DEFINE_GUID / SNDMSG）或 CRT 名字（free / memcpy /
 # _aligned_free）误入声明清单；本表保留作兜底。
-# FlatSB_GetScrollPropPtr 是真实未实现（_WIN64 分支才有原型，其余平台 #define
-# 别名），不再从 no_def 里排除。
 MACROS = {"LOWORD", "HIWORD", "DEFINE_GUID", "IsEqualGUID", "SNDMSG", "wcstok",
           "free", "memcpy", "_aligned_free"}
 
@@ -328,7 +327,7 @@ A("以下 API 有真实行为，但口径与 Win32 存在差异，移植时需�
 A("")
 A("| API | swinx 口径 |")
 A("|---|---|")
-for n in ["GetACP", "IsValidCodePage", "SetLastError", "GetLastError", "ExitThread", "GetNearestColor", "DbgBreakPoint"]:
+for n in ["GetACP", "IsValidCodePage", "SetLastError", "GetLastError", "ExitThread", "GetExitCodeThread", "GetNearestColor", "DbgBreakPoint"]:
     A("| `%s` | %s |" % (n, data[n]["note"]))
 A("| `CRITICAL_SECTION` 族 | 内部为 `std::recursive_mutex`，支持递归加锁（同 Win32） |")
 A("| `InitializeSRWLock`/SRWLock 族 | 内部为自研 `SRwLock`（见 `src/SRwLock.hpp`） |")

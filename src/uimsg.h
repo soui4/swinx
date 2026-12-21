@@ -2,6 +2,7 @@
 #define _UIMSG_H_
 #include "sfr_config.h"   /* SFR_PLATFORM：freertos 端口没有真实窗口系统 */
 #include <mutex>
+#include <list>
 #include <string>
 #include <string.h>
 #include <hook.h>
@@ -237,6 +238,37 @@ struct Msg : MSG
         }
     }
 };
+
+// Mouse messages whose lParam is a client coordinate. WM_MOUSEWHEEL /
+// WM_MOUSEHWHEEL keep screen coordinates in lParam on Win32 and are excluded.
+bool IsClientPosMouseMessage(UINT message);
+
+bool IsMouseMessage(UINT message);
+
+// GetParent() also reports the owner of a top-level window. An owned popup
+// does not move with its owner, so only real child chains are followed.
+bool IsWindowOrDescendant(HWND hWnd, HWND hAncestor);
+
+// Fill MSG::pt for a message posted from code (no live platform event) using
+// Win32 MSG::pt semantics (screen coordinates):
+//   - client-coordinate mouse messages: map lParam through ClientToScreen
+//   - WM_MOUSEWHEEL / WM_MOUSEHWHEEL: lParam already holds screen coords
+//   - WM_MOUSELEAVE: current cursor position
+//   - other messages: (0,0)
+POINT ComputePostedMsgPt(UINT message, HWND hWnd, LPARAM lp);
+void FillPostedMsgPt(Msg *msg, HWND hWnd);
+
+// MSG::pt is the canonical screen coordinate of a mouse message. Recompute the
+// client coordinate in lParam from it whenever the target window moves, so an
+// application that computes `window + (client - clickClient)` stays equivalent
+// to `pointerScreen + grabOffset` and never accumulates drift.
+//
+// dx/dy are the origin delta of the window that moved; pass 0 when the cached
+// window rect is already current (e.g. while converting a raw platform event).
+void RecomputeMouseClientCoord(Msg *msg, int dx, int dy);
+
+void ShiftQueuedMouseClientCoords(std::list<Msg *> &queue, Msg *peek,
+                                         bool peekOwned, HWND hWnd, int dx, int dy);
 
 struct MsgW2A : Msg{
     MsgW2A(MsgReply *reply = nullptr): Msg(reply){

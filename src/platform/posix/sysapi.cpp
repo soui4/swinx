@@ -2078,19 +2078,32 @@ BOOL WINAPI SystemParametersInfoA(UINT action, UINT val __attribute__((unused)),
     {
     case SPI_GETWORKAREA:
     {
-        /* No window manager insets are known here, so the work area is the
-         * whole primary screen. SOUI's input-method window clamps its
-         * candidate rectangle against this rect; returning an empty rect
-         * would push it off-screen. */
+        /* Win32 语义：SPI_GETWORKAREA 返回扣除任务栏/Dock/菜单栏后的可用区域。
+         * 各平台后端已经按该语义实现了 SConnection::GetWorkArea：
+         *   X11    -> _NET_WORKAREA 与显示器矩形求交
+         *   Cocoa  -> NSScreen.visibleFrame
+         *   Wayland-> 显示器矩形（合成器不暴露面板内缩，退化为整屏）
+         * 统一走它，调用方（启程输入法的贴边/候选窗钳制）就能和 Windows 共用
+         * 同一套逻辑，不必再做平台补偿。空矩形时退回整屏，避免把窗口钳到 0,0。 */
         RECT *rc = (RECT *)ptr;
         if (!rc)
             return FALSE;
         SConnection *conn = SConnMgr::instance()->getConnection();
+        if (!conn)
+            return FALSE;
         HMONITOR hMonitor = conn->GetScreen(0);
-        rc->left = 0;
-        rc->top = 0;
-        rc->right = conn->GetScreenWidth(hMonitor);
-        rc->bottom = conn->GetScreenHeight(hMonitor);
+        // Use a zero-initialised local: a backend may fail before writing all
+        // fields, and the caller's RECT may be uninitialised stack memory.
+        RECT rcWork = { 0, 0, 0, 0 };
+        conn->GetWorkArea(hMonitor, &rcWork);
+        if (rcWork.right <= rcWork.left || rcWork.bottom <= rcWork.top)
+        {
+            rcWork.left = 0;
+            rcWork.top = 0;
+            rcWork.right = conn->GetScreenWidth(hMonitor);
+            rcWork.bottom = conn->GetScreenHeight(hMonitor);
+        }
+        *rc = rcWork;
         return TRUE;
     }
     case SPI_GETWHEELSCROLLLINES:
@@ -3885,6 +3898,7 @@ struct ThreadObj
     pthread_t thread;
     std::atomic<DWORD> nSuspend;
     std::atomic<bool> bExited; // user routine has returned
+    std::atomic<DWORD> exitCode;
     bool bCreateSuspended;
 #ifdef __linux__
     // Register state captured when SIGPARK parked the thread; GetThreadContext
@@ -3896,6 +3910,7 @@ struct ThreadObj
         : thread(0)
         , nSuspend(0)
         , bExited(false)
+        , exitCode(STILL_ACTIVE)
         , bCreateSuspended(false)
 #ifdef __linux__
         , hasParkContext(false)
@@ -4030,6 +4045,9 @@ static void *Swinx_ThreadProc(void *p)
         WaitForSingleObject(param->info->hEventResume, INFINITE);
     }
     tls_exitCode = param->lpStartAddress(param->lpParameter);
+    // Publish the return value before bExited so GetExitCodeThread sees the
+    // real code as soon as the thread object becomes signaled.
+    param->info->exitCode.store(tls_exitCode, std::memory_order_relaxed);
     param->info->bExited.store(true, std::memory_order_release);
     param->info->writeSignal(); // wakeup waitings for the thread object.
     delete param;
@@ -4061,6 +4079,36 @@ HANDLE WINAPI CreateThread(LPSECURITY_ATTRIBUTES lpThreadAttributes __attribute_
     }
     WaitForSingleObject(trdObj->hEvent, INFINITE);
     return NewSynHandle(trdObj);
+}
+
+BOOL WINAPI GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode)
+{
+    if (!lpExitCode)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // Win32 的 GetCurrentThread() 是指向调用线程自身的伪句柄；调用期间该线程
+    // 必然还活着，所以没有可用的终止码。
+    if (hThread == GetCurrentThread())
+    {
+        *lpExitCode = STILL_ACTIVE;
+        return TRUE;
+    }
+    _SynHandle *synHandle = GetSynHandle(hThread);
+    if (!synHandle || synHandle->getType() != HThread)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    ThreadObj *threadObj = (ThreadObj *)synHandle;
+    if (!threadObj->bExited.load(std::memory_order_acquire))
+    {
+        *lpExitCode = STILL_ACTIVE;
+        return TRUE;
+    }
+    *lpExitCode = threadObj->exitCode.load(std::memory_order_relaxed);
+    return TRUE;
 }
 
 BOOL WINAPI GetThreadTimes(HANDLE hThread, LPFILETIME lpCreationTime, LPFILETIME lpExitTime,

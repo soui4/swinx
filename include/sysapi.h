@@ -1170,6 +1170,10 @@ HANDLE WINAPI _get_osfhandle(int fd);
 
     BOOL WINAPI TerminateThread(HANDLE hThread, DWORD dwExitCode);
 
+#define STILL_ACTIVE 259
+
+    BOOL WINAPI GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode);
+
     VOID WINAPI ExitThread(DWORD dwExitCode);
 
     // ------------------------------------------------------------------
