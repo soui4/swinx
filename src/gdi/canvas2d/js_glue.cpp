@@ -33,8 +33,8 @@ using emscripten::val;
 extern "C" {
 
 /* 创建一个离屏 HTMLCanvasElement 并返回它。alpha≠0 时该 canvas 支持透明像素
- *（用于位图内存 DC）；窗口后备画布用 alpha=0（与可见 canvas 一致，getImageData
- * 返回不透明像素）。 */
+ *（位图内存 DC 与窗口后备画布都需要：弹窗阴影/圆角要保留半透明区域，合成时与下
+ * 层窗口做 source-over；主窗口根背景仍整幅不透明）。 */
 emscripten::val SwinxCanvasCreate(int w, int h, int alpha)
 {
     val document = val::global("document");
@@ -445,11 +445,9 @@ void SwxXform(int ctxId, double a, double b, double c, double d, double e, doubl
 /* 离屏窗口画布 → 显示画布 的直接合成。
  * __swxDisplay 由 soui.html 在创建显示画布 ctx 时挂到 window 上。
  *
- * 这里用默认的 source-over 就够，不需要像 BitBlt(SRCCOPY) 那样换成 copy：
- * 窗口后备画布是 SwinxCanvasCreateSurfaceRaw(cx, cy, alpha=0) 建的，也就是
- * getContext('2d', {alpha:false})，源像素的 alpha 恒为 255，合成与替换等价，
- * 透明源让上一帧透出来的那条路径在这里不存在（可能含透明的 memRT → 窗口画布
- * 那一跳由 gdi.cpp 的 blitRop 负责，见那里的说明）。 */
+ * 默认 source-over 混合：窗口后备画布带 alpha（CreateWindowSurface 传 1），
+ * 弹窗阴影/圆角才能透出下层窗口；主窗口根背景不透明时与替换等价。
+ * （可能含透明的 memRT → 窗口画布那一跳由 gdi.cpp 的 blitRop 负责。） */
 EM_JS(void, swx_present_surface, (int srcId, double sx, double sy, double w, double h, double dx, double dy),
 {
     var g = globalThis;
