@@ -1462,7 +1462,9 @@ cairo_surface_t *SConnection::CreateWindowSurface(HWND, int cx, int cy)
         cx = 1;
     if (cy < 1)
         cy = 1;
-    return (cairo_surface_t *)SwinxCanvasCreateSurfaceRaw(cx, cy, 0);
+    // 窗口后备画布带 alpha：顶层弹窗（下拉列表）用透明阴影需要保留半透明像素，
+    // 合成到显示画布时走 drawImage 的 source-over 混合；主窗口根背景仍然整幅不透明。
+    return (cairo_surface_t *)SwinxCanvasCreateSurfaceRaw(cx, cy, 1);
 }
 
 cairo_surface_t *SConnection::ResizeSurface(cairo_surface_t *surface, HWND, int cx, int cy)
@@ -2035,10 +2037,11 @@ void SConnection::presentPending(HWND hWnd, const RECT &rcPending)
     if (w <= 0 || h <= 0)
         return;
 
-    // 上屏：把这块离屏画布的脏矩形**直接 drawImage 合成到显示画布**。
-    // 合成在这里与替换等价：窗口后备画布按 alpha:false 建（CreateWindowSurface →
-    // SwinxCanvasCreateSurfaceRaw(..., 0)），源永不透明；可能含透明的 memRT→窗口画布
-    // 那一跳才需要替换语义，见 canvas2d/gdi.cpp 的 blitRop。
+    // 上屏：把这块离屏画布的脏矩形直接 drawImage 合成到显示画布。
+    // 窗口后备画布带 alpha（CreateWindowSurface -> SwinxCanvasCreateSurfaceRaw(..., 1)），
+    // 源像素按 alpha 与显示画布做 source-over 混合，弹窗的透明阴影/圆角才能透出下层窗口；
+    // 主窗口根背景整幅不透明，结果与替换等价。memRT→窗口画布那一跳的替换语义见
+    // canvas2d/gdi.cpp 的 blitRop。
     // fb（SwinxFbBits）在 canvas2d 下只作为"有新帧"的信令载体，不再承载像素；
     // JS 侧按 Module.fbFormat==='canvas' 跳过像素搬运（见 soui.html 的 presentDirtyRect）。
     SwxPresentSurface(surface->ctxId, sx, sy, w, h, fx, fy);
