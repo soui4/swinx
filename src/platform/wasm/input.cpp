@@ -32,6 +32,93 @@ static void SyncMouseButtonState(SConnection *conn, UINT message, WPARAM fwKeys)
     conn->SetKeyDown(VK_MBUTTON, (fwKeys & MK_MBUTTON) != 0);
 }
 
+// 双击合成：与 Win32 一样在 capture / 目标窗口都解析完之后判定，并且要求
+// 第二次按下的目标窗口与第一次相同。弹层（下拉窗）打开时由弹层持有 capture，
+// 关闭后第二下又落到宿主：这两种情况下目标窗口已经换了，自然保持普通
+// WM_*BUTTONDOWN；只有树/列表/按钮等在同一窗口上连续两下才会升级为
+// WM_*BUTTONDBLCLK。类样式 CS_DBLCLKS 由 wnd.cpp 记在 _Window::bAutoDblClick。
+namespace
+{
+struct LastButtonDown
+{
+    HWND hWnd;
+    UINT message;
+    DWORD tick;
+    int x; // screen coordinates, same frame as SwinxInjectMouse's (x, y)
+    int y;
+};
+
+// swinx 进程级状态放函数内静态（见 swinx/AGENTS.md §3），wasm 单线程。
+LastButtonDown &GetLastButtonDown()
+{
+    static LastButtonDown s_state = {0, 0, 0, 0, 0};
+    return s_state;
+}
+
+// Win32 默认 SM_CXDOUBLECLK / SM_CYDOUBLECLK 为 4px；swinx 的 GetSystemMetrics
+// 对这两项返回 1（见 platform/common/sysapi.cpp），不能拿它当阈值。
+const int kDoubleClickSlop = 4;
+
+bool WithinDoubleClickSlop(int x1, int y1, int x2, int y2)
+{
+    int dx = x1 - x2;
+    int dy = y1 - y2;
+    if (dx < 0)
+        dx = -dx;
+    if (dy < 0)
+        dy = -dy;
+    return dx <= kDoubleClickSlop && dy <= kDoubleClickSlop;
+}
+
+void MaybeSynthesizeDblClk(SConnection *conn, WndObj &tgtObj, HWND hTarget, UINT &message, int x, int y)
+{
+    LastButtonDown &last = GetLastButtonDown();
+    if (message == WM_LBUTTONDBLCLK || message == WM_RBUTTONDBLCLK || message == WM_MBUTTONDBLCLK)
+    {
+        // 宿主自己送来的 DBLCLK 也是一次完整双击：清掉配对状态，避免紧随
+        // 其后的单次按下和之前的第一次按下（仍在 400ms/4px 内）配成第二次双击。
+        last.hWnd = 0;
+        last.message = 0;
+        last.tick = 0;
+        return;
+    }
+    if (message != WM_LBUTTONDOWN && message != WM_RBUTTONDOWN && message != WM_MBUTTONDOWN)
+        return;
+    DWORD now = GetTickCount();
+    bool bDbl = tgtObj && tgtObj->bAutoDblClick && last.hWnd == hTarget && last.message == message &&
+                (DWORD)(now - last.tick) <= conn->GetDoubleClickTime() &&
+                WithinDoubleClickSlop(x, y, last.x, last.y);
+    if (bDbl)
+    {
+        // 配对成功后清空状态：再下一击按新的第一击算，与原来 JS 宿主的
+        // 配对语义一致，不会让连续快速点击之后每一下都变成双击。
+        last.hWnd = 0;
+        last.message = 0;
+        last.tick = 0;
+        switch (message)
+        {
+        case WM_LBUTTONDOWN:
+            message = WM_LBUTTONDBLCLK;
+            break;
+        case WM_RBUTTONDOWN:
+            message = WM_RBUTTONDBLCLK;
+            break;
+        default:
+            message = WM_MBUTTONDBLCLK;
+            break;
+        }
+    }
+    else
+    {
+        last.hWnd = hTarget;
+        last.message = message;
+        last.tick = now;
+        last.x = x;
+        last.y = y;
+    }
+}
+} // namespace
+
 void SwinxInjectMouse(HWND hWnd, UINT message, int x, int y, WPARAM fwKeys)
 {
     tid_t tid = 0;
@@ -41,6 +128,11 @@ void SwinxInjectMouse(HWND hWnd, UINT message, int x, int y, WPARAM fwKeys)
     SConnection *conn = SConnMgr::instance()->getConnection(tid);
     if (!conn)
         return;
+
+    // 触摸/笔轻点模拟的左键按下：带私有标志，不参与双击配对（入消息前会
+    // 把该位去掉），保持"触摸轻点只产生普通按下"的行为。
+    const BOOL bAllowDblClk = (fwKeys & SWINX_INJECT_NO_DBLCLICK) == 0;
+    fwKeys &= ~(WPARAM)SWINX_INJECT_NO_DBLCLICK;
 
     // update the (virtual) cursor position in screen coordinates
     conn->SetCursorPos(x, y);
@@ -74,6 +166,11 @@ void SwinxInjectMouse(HWND hWnd, UINT message, int x, int y, WPARAM fwKeys)
     WndObj tgtObj = WndMgr::fromHwnd(hTarget);
     if (!tgtObj || tgtObj->bDestroyed)
         return;
+
+    // 双击在这里合成：目标窗口（capture 或命中窗）已经确定，弹层开关造成的
+    // 跨窗口第二下不会被误判为双击。
+    if (bAllowDblClk)
+        MaybeSynthesizeDblClk(conn, tgtObj, hTarget, message, x, y);
 
     // screen -> client (client origin == window origin on this port)
     x -= tgtObj->rc.left;

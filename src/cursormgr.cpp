@@ -1,5 +1,7 @@
 #include "cursormgr.h"
+#ifndef __EMSCRIPTEN__
 #include "cursors.hpp"
+#endif
 #include <assert.h>
 #include "cursorid.h"
 /* NOTE: function-local static, NOT a namespace-scope global.  On bare metal
@@ -12,6 +14,7 @@ static CursorMgr &s_cursorMgr()
     return inst;
 }
 
+#ifndef __EMSCRIPTEN__
 struct CData
 {
     const unsigned char *buf;
@@ -107,6 +110,7 @@ static bool getStdCursorCData(WORD wId, CData &data)
     }
     return ret;
 }
+#endif /* !__EMSCRIPTEN__ */
 
 CursorMgr::CursorMgr()
 {
@@ -146,6 +150,14 @@ HCURSOR CursorMgr::_LoadCursor(LPCSTR lpCursorName)
         WORD wId = (WORD)(ULONG_PTR)lpCursorName;
         if (m_stdCursor.find(wId) != m_stdCursor.end())
             return m_stdCursor[wId];
+#ifdef __EMSCRIPTEN__
+        /* The wasm host owns the visible pointer (CSS cursor). The canvas2d
+         * SConnection only stores the cursor handle, so skip the embedded
+         * .cur bitmaps and return a lightweight tagged icon object. */
+        HICON__ *pIcon = new HICON__();
+        pIcon->fIcon = FALSE;
+        ret = (HCURSOR)pIcon;
+#else
         CData data;
         if (!getStdCursorCData(wId, data))
         {
@@ -158,6 +170,7 @@ HCURSOR CursorMgr::_LoadCursor(LPCSTR lpCursorName)
              * bridge): degrade gracefully instead of asserting */
             return 0;
         }
+#endif
         SetCursorID((HICON)ret, wId);
         m_stdCursor.insert(std::make_pair(wId, ret));
     }

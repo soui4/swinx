@@ -24,6 +24,20 @@
 // post a mouse event: WM_MOUSEMOVE / WM_LBUTTONDOWN / WM_LBUTTONUP /
 // WM_RBUTTONDOWN / WM_RBUTTONUP / WM_MBUTTONDOWN / WM_MBUTTONUP.
 // (x, y) are screen coordinates; fwKeys are the MK_* key flags.
+//
+// Double-click synthesis: the JS host only sends plain button-downs.  Once the
+// target window is resolved (capture, else WindowFromPoint), a second down for
+// the same button on the SAME window within GetDoubleClickTime() and 4px of the
+// previous down is posted as WM_*BUTTONDBLCLK instead -- provided the window
+// class has CS_DBLCLKS (WndObj::bAutoDblClick).  A second down that lands on a
+// different window (a popup opened/closed in between) stays a plain down.
+//
+// OR-ed into fwKeys to mark an injected button-down as coming from the host's
+// touch/pen tap emulation: it must not take part in double-click synthesis
+// (a touch tap is a tap, not a mouse double click; the JS host used to skip
+// touch/pen taps before DBLCLK synthesis moved here).  The bit is masked off
+// before the message is posted.
+#define SWINX_INJECT_NO_DBLCLICK 0x40000000
 void SwinxInjectMouse(HWND hWnd, UINT message, int x, int y, WPARAM fwKeys);
 
 // post a keyboard event: WM_KEYDOWN / WM_KEYUP / WM_SYSKEYDOWN /
