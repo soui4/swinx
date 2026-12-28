@@ -17,9 +17,19 @@
 #define DEFAULT_MIN_ITEM_WIDTH 100
 #define TIMERID_POPSUBMENU     100
 #define TIMESPAN_PUPUPSUBMENU  500
-/* 菜单循环会阻塞在 WaitMessage 上，用它定期唤醒并复查「菜单是否还持有焦点」。 */
+/* 菜单循环会阻塞在 WaitMessage 上，用它定期唤醒并复查「菜单是否仍在前台」。 */
 #define TIMERID_MENU_POLL  101
 #define TIMESPAN_MENU_POLL 15
+/* 菜单项超出屏幕高度时的滚动条箭头自动重复：按下先等待再连续步进。 */
+#define TIMERID_MENU_SCROLL     102
+#define TIMESPAN_SCROLL_DELAY   300
+#define TIMESPAN_SCROLL_REPEAT  60
+
+/* 菜单项标志里「类型」与「状态」分属两个独立位域。MENUITEMINFO 的 fType /
+ * fState 与内部 m_uMenuFlag 共用一份存储，读写时必须按各自掩码拆分，不能
+ * 像早期实现那样把整个 uFlag 原样当成 fState 或 fType 返回。 */
+#define MENU_TYPE_MASK  (MF_BITMAP | MF_MENUBARBREAK | MF_MENUBREAK | MF_OWNERDRAW | MFT_RADIOCHECK | MF_SEPARATOR)
+#define MENU_STATE_MASK (MFS_GRAYED | MF_CHECKED | MF_HILITE | MF_DEFAULT)
 
 #if defined(__APPLE__)
 /* 由 cocoa 平台层（SNsWindow.mm）实现：菜单跟踪期间补发鼠标移动，并在
@@ -82,8 +92,6 @@ class SMenuItem {
 
     void SetCheck(bool bCheck);
 
-    void SetHotItem(bool bHot);
-
     UINT GetDrawState() const;
 
     SIZE GetItemSize(HDC hdc);
@@ -104,11 +112,9 @@ class SMenuItem {
     void ModifyMenuFlag(UINT uFlag);
 
   protected:
-    bool m_bIsHotItem = false;
+    UINT m_uMenuFlag = MF_ENABLED;
 
-    UINT m_uMenuFlag;
-
-    UINT m_id;
+    UINT m_id = 0;
 
     SIZE m_size = { DEFAULT_MIN_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT };
 
@@ -131,7 +137,19 @@ class CMenu : public CNativeWnd {
     std::vector<SMenuItem> m_lsMenuItem;
 
     int m_iSelItem = -1;
-    int m_iHoverItem = -1;
+
+    /* 滚动状态：m_iScrollOffset 是内容区顶部相对第一项顶部的像素偏移。
+     * 只有总高度超过可用高度（屏幕/工作区或 MIM_MAXHEIGHT）时才启用滚动，
+     * 此时窗口顶部/底部各留一条箭头区，内容区高度 m_iContentHeight。 */
+    bool m_bScrollable = false;
+    int m_iScrollOffset = 0;
+    int m_iScrollArrowH = 0;
+    int m_iContentHeight = 0;
+    int m_iTotalHeight = 0;
+    int m_iScrollArrowPressed = 0; // 0=无，-1=上箭头，+1=下箭头
+    int m_iHoverArrow = 0;         // 0=无，-1=上箭头，+1=下箭头
+    int m_iWheelRemainder = 0;
+    int m_cyMax = 0;               // MIM_MAXHEIGHT 设置的像素上限，0 表示不限
 
   protected:
     int GetNextMenuItem(int iItem, BOOL bForword);
@@ -142,13 +160,48 @@ class CMenu : public CNativeWnd {
 
     void InvalidateItem(int iItem);
 
+    void InvalidateScrollArea();
+
     int Pos2Item(POINT pt) const;
+
+    int GetContentTop() const
+    {
+        return m_bScrollable ? m_iScrollArrowH : 0;
+    }
+
+    int GetContentBottom() const
+    {
+        return GetContentTop() + m_iContentHeight;
+    }
+
+    int GetScrollArrowHeight() const;
+
+    int GetMaxScrollOffset() const;
+
+    void SetScrollOffset(int iOffset, bool bInvalidate = true);
+
+    void EnsureItemVisible(int iItem);
+
+    BOOL ScrollItems(int nItems);
+
+    BOOL ScrollPage(int nDir);
+
+    int HitTestScrollArrow(POINT pt) const;
+
+    void StopScrollRepeat();
+
+    void StartScrollRepeat(int dir);
+
+    void DrawScrollArrow(HDC hdc, const RECT &rc, bool bUp, bool bEnabled);
 
     SMenuItem *GetMenuItem(int iItem);
 
-    BOOL HoverItem(int iItem);
-
     BOOL SelectItem(int iItem);
+
+    /* 退出/隐藏菜单时清理瞬时状态：高亮项、子菜单计时器、滚动重复计时器与
+     * 箭头状态。此前 ExitMenu 只把窗口 SW_HIDE 掉，选中/悬挂状态会残留到
+     * 下一次 TrackPopupMenu，导致复用同一 HMENU 时首屏出现幽灵高亮。 */
+    void OnExitMenu();
 
     /* 选择项变化时向菜单 owner 发送 WM_MENUSELECT，语义与 Win32 一致：
      * 系统菜单会用它驱动帮助文本、状态栏提示和皮肤预览等界面。iItem 为 -1
@@ -179,6 +232,12 @@ class CMenu : public CNativeWnd {
 
     BOOL InsertMenu(UINT uPosition, UINT uFlags, UINT_PTR nIDNewItem, LPCSTR strText);
 
+    SMenuItem *InsertItemInternal(UINT uPosition, UINT uFlags, UINT_PTR nIDNewItem, LPCSTR lpString, LPCSTR lpData);
+
+    bool ResolveSubMenu(UINT_PTR hSubMenu, CMenu *&pSubMenu) const;
+
+    bool ContainsMenu(CMenu *pTarget);
+
     BOOL AppendMenu(UINT uFlags, int uIDNewItem, LPCSTR lpNewItem);
 
     BOOL CheckMenuRadioItem(UINT idFirst, UINT idLast, UINT idCheck, UINT uFlags);
@@ -201,11 +260,11 @@ class CMenu : public CNativeWnd {
 
     BOOL SetContextHelpId(DWORD dwId);
 
-    BOOL InsertMenuItem(UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi);
+    BOOL InsertMenuItem(UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi);
 
-    BOOL SetMenuItemInfo(UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi);
+    BOOL SetMenuItemInfo(UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi);
 
-    BOOL GetMenuItemInfo(UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi);
+    BOOL GetMenuItemInfo(UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi);
 
     BOOL EnableMenuItem(UINT uIDEnableItem, UINT uEnable);
 
@@ -241,19 +300,28 @@ class CMenu : public CNativeWnd {
 
     void OnPaint(HDC hdc);
 
+    void OnLButtonDown(UINT nFlags, POINT point);
+
     void OnLButtonUp(UINT nFlags, POINT point);
 
     void OnMouseMove(UINT nFlags, POINT point);
 
     void OnMouseLeave();
 
+    BOOL OnMouseWheel(UINT nFlags, short zDelta, POINT pt);
+
+    void OnDestroy();
+
     BEGIN_MSG_MAP_EX(CMenu)
         MSG_WM_MOUSEMOVE(OnMouseMove)
         MSG_WM_PAINT(OnPaint)
         MSG_WM_MOUSELEAVE(OnMouseLeave)
+        MSG_WM_MOUSEWHEEL(OnMouseWheel)
+        MSG_WM_LBUTTONDOWN(OnLButtonDown)
         MSG_WM_LBUTTONUP(OnLButtonUp)
         MSG_WM_KEYDOWN(OnKeyDown)
         MSG_WM_TIMER(OnTimer)
+        MSG_WM_DESTROY(OnDestroy)
         CHAIN_MSG_MAP(CNativeWnd)
     END_MSG_MAP()
 
@@ -277,6 +345,8 @@ class CMenu : public CNativeWnd {
     CMenu *m_pParent = nullptr;
 
     ULONG_PTR m_dwMenuData;
+    HBRUSH m_hbrBack;
+    DWORD m_dwMenuStyle;
 };
 
 //--------------------------------------------------------------------------------
@@ -292,17 +362,19 @@ class SMenuRunData {
 
   public:
     SMenuRunData(HWND hOwner)
-        : m_bExit(FALSE)
+        : m_bHasExclude(FALSE)
+        , m_bExit(FALSE)
         , m_nCmdID(-1)
         , m_hOwner(hOwner)
     {
+        memset(&m_tpmParams, 0, sizeof(m_tpmParams));
     }
 
     BOOL IsMenuWnd(HWND hWnd)
     {
         for (auto ite : m_lstMenu)
         {
-            if (ite->m_hWnd == hWnd)
+            if (ite && ite->m_hWnd == hWnd)
                 return TRUE;
         }
         return FALSE;
@@ -310,6 +382,13 @@ class SMenuRunData {
 
     void PushMenu(CMenu *pMenu)
     {
+        if (!pMenu)
+            return;
+        for (auto ite : m_lstMenu)
+        {
+            if (ite == pMenu)
+                return;
+        }
         m_lstMenu.push_back(pMenu);
     }
 
@@ -320,20 +399,23 @@ class SMenuRunData {
         return m_lstMenu.back();
     }
 
-    CMenu *PopMenu()
+    void RemoveMenu(CMenu *pMenu)
     {
-        if (m_lstMenu.empty())
-            return 0;
-        CMenu *pMenuEx = m_lstMenu.back();
-        m_lstMenu.pop_back();
-        return pMenuEx;
+        for (auto ite = m_lstMenu.begin(); ite != m_lstMenu.end(); ++ite)
+        {
+            if (*ite == pMenu)
+            {
+                m_lstMenu.erase(ite);
+                return;
+            }
+        }
     }
 
     CMenu *SMenuFromHwnd(HWND hWnd)
     {
         for (auto ite : m_lstMenu)
         {
-            if (ite->m_hWnd == hWnd)
+            if (ite && ite->m_hWnd == hWnd)
                 return ite;
         }
         return NULL;
@@ -346,13 +428,22 @@ class SMenuRunData {
 
     void ExitMenu(int nCmdID)
     {
-        for (auto ite : m_lstMenu)
-        {
-            ::ShowWindow(ite->m_hWnd, SW_HIDE);
-        }
-        m_lstMenu.clear();
+        std::list<CMenu *> menus;
+        menus.swap(m_lstMenu);
         m_bExit = TRUE;
         m_nCmdID = nCmdID;
+        /* 先清每个菜单的瞬时状态，再统一隐藏窗口：隐藏会触发平台层的焦点/
+         * 激活状态处理，期间不应再有残留的选中项或正在触发的子菜单定时器。 */
+        for (auto ite : menus)
+        {
+            if (ite)
+                ite->OnExitMenu();
+        }
+        for (auto ite : menus)
+        {
+            if (ite && ::IsWindow(ite->m_hWnd))
+                ::ShowWindow(ite->m_hWnd, SW_HIDE);
+        }
     }
 
     int GetCmdID()
@@ -365,9 +456,29 @@ class SMenuRunData {
         return m_hOwner;
     }
 
+    void SetExcludeRect(LPTPMPARAMS prcRect)
+    {
+        if (prcRect && prcRect->cbSize == sizeof(TPMPARAMS))
+        {
+            m_tpmParams = *prcRect;
+            m_bHasExclude = TRUE;
+        }
+        else
+        {
+            memset(&m_tpmParams, 0, sizeof(m_tpmParams));
+            m_bHasExclude = FALSE;
+        }
+    }
+
+    LPTPMPARAMS GetExcludeRect()
+    {
+        return m_bHasExclude ? &m_tpmParams : nullptr;
+    }
+
   protected:
     std::list<CMenu *> m_lstMenu;
-    LPTPMPARAMS m_prcRect = nullptr;
+    TPMPARAMS m_tpmParams;
+    BOOL m_bHasExclude;
     BOOL m_bExit;
     int m_nCmdID;
     HWND m_hOwner;
@@ -411,9 +522,10 @@ SIZE SMenuItem::GetItemSize(HDC hdc)
     }
     else
     {
-        SIZE szSize;
-        ::GetTextExtentPoint32A(hdc, m_strTitle.c_str(), m_strTitle.size(), &szSize);
+        SIZE szSize = { 0, 0 };
+        ::GetTextExtentPoint32A(hdc, m_strTitle.c_str(), (int)m_strTitle.size(), &szSize);
         m_size.cx = szSize.cx + GetMenuCheckAreaWidth() + MENU_TRAILING_PAD;
+        m_size.cy = DEFAULT_ITEM_HEIGHT;
     }
     return m_size;
 }
@@ -467,7 +579,7 @@ void SMenuItem::SetText(LPCSTR pszTitle)
 bool SMenuItem::IsEnable() const
 {
     // 低两位
-    return (m_uMenuFlag & 0b11) == MF_ENABLED;
+    return (m_uMenuFlag & MFS_GRAYED) == MF_ENABLED;
 }
 
 void SMenuItem::SetSelect(bool bSel)
@@ -480,11 +592,6 @@ void SMenuItem::SetCheck(bool bCheck)
     m_uMenuFlag = bCheck ? (m_uMenuFlag | MF_CHECKED) : (m_uMenuFlag & (~MF_CHECKED));
 }
 
-void SMenuItem::SetHotItem(bool bHot)
-{
-    m_uMenuFlag = bHot ? (m_uMenuFlag | MF_HILITE) : (m_uMenuFlag & (~MF_HILITE));
-}
-
 UINT SMenuItem::GetDrawState() const
 {
     UINT state = 0;
@@ -493,8 +600,8 @@ UINT SMenuItem::GetDrawState() const
         state |= ODS_HOTLIGHT | ODS_SELECTED;
     if (m_uMenuFlag & MF_CHECKED)
         state |= ODS_CHECKED;
-    if (m_uMenuFlag & MF_GRAYED)
-        state |= ODS_GRAYED;
+    if (!IsEnable())
+        state |= ODS_GRAYED | ODS_DISABLED;
     return state;
 }
 
@@ -510,12 +617,15 @@ CMenu *SMenuItem::GetSubMenu()
 
 //////////////////////////////////////////////////////////////////////////
 CMenu::CMenu(SMenuItem *pParent __attribute__((unused)))
-    : m_bMenuInitialized(FALSE)
+    : m_dwContextHelpId(0)
+    , m_bMenuInitialized(FALSE)
     /* SOUI 的 SMenu 用 GetMenuInfo(MIM_MENUDATA) 判断一个弹出菜单上是否已经
      * 挂了 SMenuAttr：这里不初始化时是堆上的随机值，它会被当成有效指针跳过
      * 挂接，菜单销毁阶段再对随机值 Release 直接崩溃（换肤菜单的二级弹窗
      * 就是由 CreatePopupMenu 现场创建的）。 */
     , m_dwMenuData(0)
+    , m_hbrBack(nullptr)
+    , m_dwMenuStyle(0)
 {
 }
 
@@ -526,20 +636,197 @@ CMenu::~CMenu(void)
 
 int CMenu::GetNextMenuItem(int iItem, BOOL bForword)
 {
-    int change = bForword ? 1 : -1;
-    int next = iItem + change;
-    for (;;)
+    int count = (int)m_lsMenuItem.size();
+    if (count <= 0)
+        return -1;
+    int step = bForword ? 1 : -1;
+    int cur = iItem;
+    if (cur < 0 || cur >= count)
+        cur = bForword ? -1 : count;
+    /* 菜单项是否可用看低两位（MF_ENABLED=0，MF_GRAYED/MF_DISABLED 均不可用），
+     * 同时跳过分隔线——旧实现只判断 MF_DISABLED，键盘会停在 MF_GRAYED 项或
+     * 分隔线上，回车后选中空菜单项。 */
+    for (int n = 0; n < count; n++)
     {
-        if (next < 0 || next >= (int)m_lsMenuItem.size())
-        {
-            next = -1;
+        cur += step;
+        if (cur < 0 || cur >= count)
             break;
-        }
-        if ((m_lsMenuItem[next].m_uMenuFlag & MF_DISABLED) == 0)
-            break;
-        next += change;
+        const SMenuItem &item = m_lsMenuItem[cur];
+        if (item.IsEnable() && !item.IsSeparator())
+            return cur;
     }
-    return next;
+    return -1;
+}
+
+int CMenu::GetScrollArrowHeight() const
+{
+    SIZE sz = GetMenuCheckMarkSize();
+    int h = sz.cy > 0 ? sz.cy : MENU_CHECK_BASE_SIZE;
+    if (h < 12)
+        h = 12;
+    return h;
+}
+
+int CMenu::GetMaxScrollOffset() const
+{
+    int maxOffset = m_iTotalHeight - m_iContentHeight;
+    return maxOffset > 0 ? maxOffset : 0;
+}
+
+void CMenu::SetScrollOffset(int iOffset, bool bInvalidate)
+{
+    int maxOffset = GetMaxScrollOffset();
+    if (iOffset < 0)
+        iOffset = 0;
+    else if (iOffset > maxOffset)
+        iOffset = maxOffset;
+    if (iOffset == m_iScrollOffset)
+        return;
+    m_iScrollOffset = iOffset;
+    if (bInvalidate)
+        InvalidateScrollArea();
+}
+
+void CMenu::InvalidateScrollArea()
+{
+    if (::IsWindow(m_hWnd))
+        ::InvalidateRect(m_hWnd, nullptr, FALSE);
+}
+
+void CMenu::EnsureItemVisible(int iItem)
+{
+    if (!m_bScrollable)
+        return;
+    if (iItem < 0 || iItem >= (int)m_lsMenuItem.size())
+        return;
+    int top = 0;
+    for (int i = 0; i < iItem; i++)
+        top += m_lsMenuItem[i].m_size.cy;
+    int bottom = top + m_lsMenuItem[iItem].m_size.cy;
+    int offset = m_iScrollOffset;
+    if (top < offset)
+    {
+        offset = top;
+    }
+    else if (bottom > offset + m_iContentHeight)
+    {
+        offset = bottom - m_iContentHeight;
+        if (offset > top)
+            offset = top; // 菜单项比内容区还高时优先显示顶部
+    }
+    SetScrollOffset(offset);
+}
+
+BOOL CMenu::ScrollItems(int nItems)
+{
+    if (!m_bScrollable || nItems == 0)
+        return FALSE;
+    int offset = m_iScrollOffset;
+    int maxOffset = GetMaxScrollOffset();
+    if (nItems > 0)
+    {
+        for (int step = 0; step < nItems; step++)
+        {
+            int itemTop = 0;
+            int nextTop = -1;
+            for (size_t i = 0; i < m_lsMenuItem.size(); i++)
+            {
+                if (itemTop > offset)
+                {
+                    nextTop = itemTop;
+                    break;
+                }
+                itemTop += m_lsMenuItem[i].m_size.cy;
+            }
+            if (nextTop < 0 || nextTop >= maxOffset)
+            {
+                offset = maxOffset;
+                break;
+            }
+            offset = nextTop;
+        }
+    }
+    else
+    {
+        for (int step = 0; step < -nItems; step++)
+        {
+            if (offset <= 0)
+            {
+                offset = 0;
+                break;
+            }
+            int itemTop = 0;
+            int prevTop = 0;
+            for (size_t i = 0; i < m_lsMenuItem.size(); i++)
+            {
+                if (itemTop >= offset)
+                    break;
+                prevTop = itemTop;
+                itemTop += m_lsMenuItem[i].m_size.cy;
+            }
+            offset = prevTop;
+        }
+    }
+    if (offset == m_iScrollOffset)
+        return FALSE;
+    if (m_iSelItem != -1)
+    {
+        SMenuItem *pSel = GetMenuItem(m_iSelItem);
+        if (pSel && pSel->GetSubMenu() && ::IsWindowVisible(pSel->GetSubMenu()->m_hWnd))
+            HideSubMenu();
+    }
+    SetScrollOffset(offset);
+    return TRUE;
+}
+
+BOOL CMenu::ScrollPage(int nDir)
+{
+    if (!m_bScrollable || nDir == 0)
+        return FALSE;
+    int offset = m_iScrollOffset + nDir * m_iContentHeight;
+    int maxOffset = GetMaxScrollOffset();
+    if (offset < 0)
+        offset = 0;
+    else if (offset > maxOffset)
+        offset = maxOffset;
+    if (offset == m_iScrollOffset)
+        return FALSE;
+    HideSubMenu();
+    SetScrollOffset(offset);
+    return TRUE;
+}
+
+int CMenu::HitTestScrollArrow(POINT pt) const
+{
+    if (!m_bScrollable)
+        return 0;
+    RECT rc;
+    if (!GetClientRect(m_hWnd, &rc))
+        return 0;
+    if (pt.x < rc.left || pt.x >= rc.right)
+        return 0;
+    if (pt.y >= rc.top && pt.y < rc.top + m_iScrollArrowH)
+        return -1;
+    if (pt.y >= rc.bottom - m_iScrollArrowH && pt.y < rc.bottom)
+        return 1;
+    return 0;
+}
+
+void CMenu::StopScrollRepeat()
+{
+    if (::IsWindow(m_hWnd))
+        ::KillTimer(m_hWnd, TIMERID_MENU_SCROLL);
+    m_iScrollArrowPressed = 0;
+}
+
+void CMenu::StartScrollRepeat(int dir)
+{
+    StopScrollRepeat();
+    if (!m_bScrollable || dir == 0)
+        return;
+    m_iScrollArrowPressed = dir;
+    m_iHoverArrow = dir;
+    ::SetTimer(m_hWnd, TIMERID_MENU_SCROLL, TIMESPAN_SCROLL_DELAY, NULL);
 }
 
 #define RGB_MENU_BK          RGB(240, 240, 240) // menu background color
@@ -552,49 +839,108 @@ int CMenu::GetNextMenuItem(int iItem, BOOL bForword)
 #define RGB_MENU_POPUP       RGB(240, 240, 240) // menu popup color
 #define RGB_MENU_SEPARATOR   RGB(200, 200, 200) // menu separator color
 
+void CMenu::DrawScrollArrow(HDC hdc, const RECT &rc, bool bUp, bool bEnabled)
+{
+    COLORREF crArrow = bEnabled ? RGB_MENU_LIGHT_TEXT : RGB_MENU_GRAY_TEXT;
+    HBRUSH br = CreateSolidBrush(crArrow);
+    HPEN pen = CreatePen(PS_SOLID, 1, crArrow);
+    HGDIOBJ oldBr = SelectObject(hdc, br);
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+
+    const SIZE checkSize = GetMenuCheckMarkSize();
+    int arrowW = MulDiv(10, checkSize.cx, MENU_CHECK_BASE_SIZE);
+    int arrowH = MulDiv(5, checkSize.cy, MENU_CHECK_BASE_SIZE);
+    if (arrowW < 4)
+        arrowW = 4;
+    if (arrowH < 2)
+        arrowH = 2;
+    int cx = (rc.left + rc.right) / 2;
+    int cy = (rc.top + rc.bottom) / 2;
+    POINT pt[3];
+    if (bUp)
+    {
+        pt[0].x = cx;
+        pt[0].y = cy - arrowH / 2;
+        pt[1].x = cx + arrowW / 2;
+        pt[1].y = cy + arrowH / 2;
+        pt[2].x = cx - arrowW / 2;
+        pt[2].y = cy + arrowH / 2;
+    }
+    else
+    {
+        pt[0].x = cx;
+        pt[0].y = cy + arrowH / 2;
+        pt[1].x = cx + arrowW / 2;
+        pt[1].y = cy - arrowH / 2;
+        pt[2].x = cx - arrowW / 2;
+        pt[2].y = cy - arrowH / 2;
+    }
+    Polygon(hdc, pt, 3);
+
+    if (oldBr)
+        SelectObject(hdc, oldBr);
+    if (oldPen)
+        SelectObject(hdc, oldPen);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
 void CMenu::DrawItemLoop(HDC memdc, RECT clentRc)
 {
     const SIZE checkSize = GetMenuCheckMarkSize();
     const int checkArea = checkSize.cx + MENU_CHECK_TO_TEXT_GAP;
+
+    /* 内容区限制在滚动箭头之间；超出内容区的菜单项既不绘制也不触发
+     * owner-draw 通知，避免长菜单在屏幕外做无用渲染。 */
+    RECT rcContent;
+    if (m_bScrollable)
+    {
+        rcContent.left = clentRc.left;
+        rcContent.right = clentRc.right;
+        rcContent.top = clentRc.top + m_iScrollArrowH;
+        rcContent.bottom = rcContent.top + m_iContentHeight;
+    }
+    else
+    {
+        rcContent = clentRc;
+    }
+
+    int saved = SaveDC(memdc);
+    SetBkMode(memdc, TRANSPARENT);
+    IntersectClipRect(memdc, rcContent.left, rcContent.top, rcContent.right, rcContent.bottom);
+
     HPEN Pen = CreatePen(PS_SOLID, 2, RGB_MENU_CHECKBOX);
     HBRUSH Brush = CreateSolidBrush(RGB_MENU_POPUP);
-    SetBkMode(memdc, TRANSPARENT);
-    SelectObject(memdc, Pen);
-    SelectObject(memdc, Brush);
+    HBRUSH GrayBrush = CreateSolidBrush(RGB_MENU_GRAY_TEXT);
+    HGDIOBJ oldPen = SelectObject(memdc, Pen);
+    HGDIOBJ oldBrushSel = SelectObject(memdc, Brush);
 
-    HBRUSH GrayBrush = CreateSolidBrush(GetSysColor(RGB_MENU_GRAY_TEXT));
-
-    int drawY = clentRc.top;
-
+    int drawY = rcContent.top - m_iScrollOffset;
     for (const auto &ite : m_lsMenuItem)
     {
-        const SIZE &size = ite.m_size;
-        RECT rc{ clentRc.left, drawY, clentRc.right, drawY + size.cy };
+        const int itemH = ite.m_size.cy;
+        RECT rc{ clentRc.left, drawY, clentRc.right, drawY + itemH };
+        drawY += itemH;
+        if (rc.bottom <= rcContent.top || rc.top >= rcContent.bottom)
+            continue;
 
         if (!ite.IsOwnerDraw())
         {
-            const char *txt = ite.m_strTitle.c_str();
             if (ite.IsSeparator())
             {
                 HBRUSH hbr = CreateSolidBrush(RGB_MENU_SEPARATOR);
                 FillRect(memdc, &rc, hbr);
                 DeleteObject(hbr);
-                drawY += size.cy;
                 continue;
             }
-            if (txt == nullptr)
-            {
-                drawY += size.cy;
-                continue;
-            }
-
+            const char *txt = ite.m_strTitle.c_str();
             UINT state = ite.GetDrawState();
 
-            if (ite.IsEnable() && state & (ODS_HOTLIGHT /* | ODS_SELECTED*/))
+            if (ite.IsEnable() && (state & (ODS_HOTLIGHT | ODS_SELECTED)))
             {
-                RECT rcBk{ clentRc.left, drawY, clentRc.right, drawY + size.cy };
                 HBRUSH hbr = CreateSolidBrush(state & ODS_SELECTED ? RGB_MENU_SEL_BK : RGB_MENU_HOTLIGHT_BK);
-                FillRect(memdc, &rcBk, hbr);
+                FillRect(memdc, &rc, hbr);
+                DeleteObject(hbr);
             }
 
             BOOL bChecked = state & ODS_CHECKED;
@@ -635,18 +981,13 @@ void CMenu::DrawItemLoop(HDC memdc, RECT clentRc)
                 Ellipse(memdc, centerPoint.x - R2, centerPoint.y - R2, centerPoint.x + R2, centerPoint.y + R2);
 
                 HPEN Pen2 = CreatePen(PS_SOLID, 2, RGB_MENU_CHECKBOX2);
-
                 HGDIOBJ BackUpPen = SelectObject(memdc, Pen2);
-
                 Ellipse(memdc, centerPoint.x - R1, centerPoint.y - R1, centerPoint.x + R1, centerPoint.y + R1);
-                if (BackUpBrush)
-                {
-                    SelectObject(memdc, BackUpBrush);
-                }
                 if (BackUpPen)
-                {
                     SelectObject(memdc, BackUpPen);
-                }
+                if (BackUpBrush)
+                    SelectObject(memdc, BackUpBrush);
+                DeleteObject(Pen2);
             }
             // 菜单文本约定 "标题\t快捷键"，与 SOUI 的 SMenuExItem::OnPaint 保持一致：
             // 标题和快捷键分成两段绘制，快捷键右对齐并预留右边距，避免贴住箭头或边缘。
@@ -667,9 +1008,7 @@ void CMenu::DrawItemLoop(HDC memdc, RECT clentRc)
             }
 
             if (oldBrush)
-            {
                 SelectObject(memdc, oldBrush);
-            }
         }
         else
         {
@@ -683,77 +1022,143 @@ void CMenu::DrawItemLoop(HDC memdc, RECT clentRc)
         if (ite.IsPopup())
         {
             // 子菜单箭头按 DPI 缩放，并以实际菜单项高度垂直居中（大小与复选标记
-            // 同一基准 MENU_CHECK_BASE_SIZE）。此前用写死的 4x6 逻辑像素，
-            // 高分屏下菜单文字/行高已放大，箭头却保持原尺寸，显得很小且偏上。
+            // 同一基准 MENU_CHECK_BASE_SIZE）。
             const int arrowW = MulDiv(4, checkSize.cx, MENU_CHECK_BASE_SIZE);
             const int arrowH = MulDiv(6, checkSize.cy, MENU_CHECK_BASE_SIZE);
             const int arrowRight = MulDiv(10, checkSize.cx, MENU_CHECK_BASE_SIZE);
-            const int itemH = rc.bottom - rc.top;
+            const int itemH2 = rc.bottom - rc.top;
             POINT pt[3] = {};
             pt[0].x = rc.right - arrowRight;
-            pt[0].y = rc.top + (itemH - arrowH) / 2;
+            pt[0].y = rc.top + (itemH2 - arrowH) / 2;
             pt[1].x = pt[0].x + arrowW;
-            pt[1].y = rc.top + itemH / 2;
+            pt[1].y = rc.top + itemH2 / 2;
             pt[2].x = pt[0].x;
             pt[2].y = pt[0].y + arrowH;
             Polygon(memdc, pt, 3);
         }
-
-        drawY += size.cy;
     }
+
+    if (oldBrushSel)
+        SelectObject(memdc, oldBrushSel);
+    if (oldPen)
+        SelectObject(memdc, oldPen);
+    RestoreDC(memdc, saved);
     DeleteObject(Pen);
     DeleteObject(Brush);
     DeleteObject(GrayBrush);
+
+    if (m_bScrollable)
+    {
+        int arrowH = m_iScrollArrowH;
+        RECT rcUp = { clentRc.left, clentRc.top, clentRc.right, clentRc.top + arrowH };
+        RECT rcDown = { clentRc.left, clentRc.bottom - arrowH, clentRc.right, clentRc.bottom };
+        int maxOffset = GetMaxScrollOffset();
+        bool bUpEnabled = m_iScrollOffset > 0;
+        bool bDownEnabled = m_iScrollOffset < maxOffset;
+        if (bUpEnabled && (m_iHoverArrow == -1 || m_iScrollArrowPressed == -1))
+        {
+            HBRUSH hbr = CreateSolidBrush(RGB_MENU_HOTLIGHT_BK);
+            FillRect(memdc, &rcUp, hbr);
+            DeleteObject(hbr);
+        }
+        if (bDownEnabled && (m_iHoverArrow == 1 || m_iScrollArrowPressed == 1))
+        {
+            HBRUSH hbr = CreateSolidBrush(RGB_MENU_HOTLIGHT_BK);
+            FillRect(memdc, &rcDown, hbr);
+            DeleteObject(hbr);
+        }
+        DrawScrollArrow(memdc, rcUp, true, bUpEnabled);
+        DrawScrollArrow(memdc, rcDown, false, bDownEnabled);
+    }
 }
 
-BOOL CMenu::InsertMenu(UINT uPos, UINT uFlag, UINT_PTR uIDNewItem, LPCSTR lpNewItem)
+bool CMenu::ContainsMenu(CMenu *pTarget)
 {
-    auto ite = m_lsMenuItem.begin();
+    if (this == pTarget)
+        return true;
+    for (auto &item : m_lsMenuItem)
+    {
+        CMenu *pSub = item.GetSubMenu();
+        if (pSub && pSub->ContainsMenu(pTarget))
+            return true;
+    }
+    return false;
+}
+
+bool CMenu::ResolveSubMenu(UINT_PTR hSubMenu, CMenu *&pSubMenu) const
+{
+    HMENU hMenu = (HMENU)hSubMenu;
+    if (!hMenu || !::IsMenu(hMenu))
+        return false;
+    CMenu *pMenu = (CMenu *)::GetWindowLongPtr((HWND)hMenu, GWL_OPAQUE);
+    if (!pMenu)
+        return false;
+    /* 把菜单自身或祖先挂成自己的子菜单会让 shared_ptr 自持有、遍历递归死循环。 */
+    if (pMenu == this || pMenu->ContainsMenu(const_cast<CMenu *>(this)))
+        return false;
+    pSubMenu = pMenu;
+    return true;
+}
+
+SMenuItem *CMenu::InsertItemInternal(UINT uPos, UINT uFlag, UINT_PTR uIDNewItem, LPCSTR lpString, LPCSTR lpData)
+{
+    CMenu *pSubMenu = nullptr;
+    if (uFlag & MF_POPUP)
+    {
+        if (!ResolveSubMenu(uIDNewItem, pSubMenu))
+            return nullptr;
+    }
+
+    std::vector<SMenuItem>::iterator ite = m_lsMenuItem.end();
     if (uFlag & MF_BYPOSITION)
     {
-        if (uPos >= m_lsMenuItem.size())
-            ite = m_lsMenuItem.end();
+        if (uPos < m_lsMenuItem.size())
+            ite = m_lsMenuItem.begin() + uPos;
     }
     else
     {
-        for (; ite < m_lsMenuItem.end(); ite++)
+        for (auto it = m_lsMenuItem.begin(); it != m_lsMenuItem.end(); ++it)
         {
-            if (ite->m_id == uPos)
+            if (it->m_id == uPos)
             {
+                ite = it;
                 break;
             }
         }
     }
 
-    auto iteItem = m_lsMenuItem.insert(ite, SMenuItem(this));
-    iteItem->m_id = uIDNewItem;
-
-    if ((MF_BITMAP | MF_OWNERDRAW) & uFlag)
-    {
-        iteItem->m_data = lpNewItem;
-    }
-    else if (lpNewItem)
-    {
-        iteItem->m_strTitle = lpNewItem;
-    }
-    iteItem->SetMenuFlag(uFlag);
+    SMenuItem item(this);
+    item.m_id = (UINT)uIDNewItem;
+    item.SetMenuFlag(uFlag);
+    if (lpData && (uFlag & (MF_BITMAP | MF_OWNERDRAW)))
+        item.m_data = lpData;
+    if (lpString && !(uFlag & (MF_BITMAP | MF_OWNERDRAW)))
+        item.m_strTitle = lpString;
     if (uFlag & MF_POPUP)
     {
-        if (!IsWindow((HWND)uIDNewItem))
-            return FALSE;
-        CMenu *pMenu = (CMenu *)GetWindowLongPtr((HWND)uIDNewItem, GWL_OPAQUE);
-        if (pMenu)
-        {
-            iteItem->m_pSubMenu.reset(pMenu);
-            iteItem->m_pSubMenu->SetParent(this);
-        }
+        item.m_pSubMenu.reset(pSubMenu);
+        pSubMenu->SetParent(this);
     }
-
-    return TRUE;
+    auto iteItem = m_lsMenuItem.insert(ite, item);
+    return &(*iteItem);
 }
 
-BOOL CMenu::SetMenuItemInfo(UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi)
+BOOL CMenu::InsertMenu(UINT uPos, UINT uFlag, UINT_PTR uIDNewItem, LPCSTR lpNewItem)
 {
+    LPCSTR lpString = lpNewItem;
+    LPCSTR lpData = nullptr;
+    if (uFlag & (MF_BITMAP | MF_OWNERDRAW))
+    {
+        lpString = nullptr;
+        lpData = lpNewItem;
+    }
+    return InsertItemInternal(uPos, uFlag, uIDNewItem, lpString, lpData) != nullptr;
+}
+
+BOOL CMenu::SetMenuItemInfo(UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi)
+{
+    if (!lpmi)
+        return FALSE;
     SMenuItem *pItem = nullptr;
     if (!fByPosition)
     {
@@ -761,100 +1166,141 @@ BOOL CMenu::SetMenuItemInfo(UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi)
     }
     else if (item < m_lsMenuItem.size())
         pItem = &m_lsMenuItem[item];
-    if (pItem)
+    if (!pItem)
+        return FALSE;
+
+    /* Win32 的 MENUITEMINFO 按 fMask 逐字段更新；fType/fState 是独立位域，
+     * 必须按掩码替换而不是原样 OR 进去（原实现 OR 后无法清除状态/类型位）。 */
+    if (lpmi->fMask & (MIIM_FTYPE | MIIM_TYPE))
     {
-        // MIIM_BITMAP        0x00000080 检索或设置 hbmpItem 成员。
-        //  MIIM_CHECKMARKS 0x00000008 检索或设置 hbmpChecked 和 hbmpUnchecked 成员。
-        //  MIIM_DATA 0x00000020 检索或设置 dwItemData 成员。
-        //  MIIM_FTYPE 0x00000100 检索或设置 fType 成员。
-        //  MIIM_ID 0x00000002 检索或设置 wID 成员。
-        //  MIIM_STATE 0x00000001 检索或设置 fState 成员。
-        //  MIIM_STRING 0x00000040 检索或设置 dwTypeData 成员。
-        //  MIIM_SUBMENU 0x00000004 检索或设置 hSubMenu 成员。
-        //  MIIM_TYPE 0x00000010 检索或设置 fType 和 dwTypeData 成员。
-        if (lpmi->fMask & MIIM_SUBMENU)
-        {
-            pItem->SetPopup(true);
-            pItem->m_pSubMenu.reset((CMenu *)GetWindowLongPtr(lpmi->hSubMenu, GWL_OPAQUE));
-            pItem->m_pSubMenu.get()->SetParent(this);
-        }
-        if (lpmi->fMask & MIIM_DATA)
-        {
-            pItem->m_data = (LPCSTR)lpmi->dwItemData;
-        }
-        // 原实现漏了 MIIM_FTYPE / MIIM_STATE：SOUI 的菜单项是 owner-draw 的，
-        // 一旦走 SetMenuItemInfo 设置 fType=MF_OWNERDRAW 而这里丢掉，
-        // IsOwnerDraw() 就为 false，菜单会退回默认绘制——'\t' 分隔的快捷键
-        // 于是被当成普通字符画成 .notdef 方块，且左右两列不再对齐。
-        if (lpmi->fMask & (MIIM_FTYPE | MIIM_TYPE))
-        {
-            pItem->ModifyMenuFlag(lpmi->fType);
-        }
-        if (lpmi->fMask & MIIM_STATE)
-        {
-            pItem->ModifyMenuFlag(lpmi->fState);
-        }
-        if (lpmi->fMask & MIIM_ID)
-        {
-            pItem->m_id = lpmi->wID;
-        }
-        return TRUE;
+        UINT uPreserve = pItem->m_uMenuFlag & MF_POPUP;
+        pItem->m_uMenuFlag = (pItem->m_uMenuFlag & ~(MENU_TYPE_MASK | MF_POPUP)) | (lpmi->fType & MENU_TYPE_MASK) | uPreserve;
     }
-    return FALSE;
+    if (lpmi->fMask & MIIM_STATE)
+    {
+        pItem->m_uMenuFlag = (pItem->m_uMenuFlag & ~MENU_STATE_MASK) | (lpmi->fState & MENU_STATE_MASK);
+    }
+    if (lpmi->fMask & MIIM_ID)
+    {
+        pItem->m_id = lpmi->wID;
+    }
+    if (lpmi->fMask & (MIIM_STRING | MIIM_TYPE))
+    {
+        bool bRaw = (lpmi->fMask & MIIM_TYPE) && (lpmi->fType & (MF_BITMAP | MF_OWNERDRAW));
+        if (bRaw)
+        {
+            pItem->m_data = lpmi->dwTypeData;
+        }
+        else if (lpmi->dwTypeData)
+        {
+            size_t len = strlen(lpmi->dwTypeData);
+            if (lpmi->cch > 0 && lpmi->cch < len)
+                len = lpmi->cch;
+            pItem->m_strTitle.assign(lpmi->dwTypeData, len);
+        }
+        else if (lpmi->fMask & (MIIM_STRING | MIIM_TYPE))
+        {
+            pItem->m_strTitle.clear();
+        }
+    }
+    if (lpmi->fMask & MIIM_SUBMENU)
+    {
+        if (lpmi->hSubMenu)
+        {
+            CMenu *pSubMenu = nullptr;
+            if (!ResolveSubMenu((UINT_PTR)lpmi->hSubMenu, pSubMenu))
+                return FALSE;
+            if (pItem->m_pSubMenu.get() != pSubMenu)
+                pItem->m_pSubMenu.reset(pSubMenu);
+            pItem->SetPopup(true);
+            pSubMenu->SetParent(this);
+        }
+        else
+        {
+            pItem->m_pSubMenu.reset();
+            pItem->SetPopup(false);
+        }
+    }
+    if (lpmi->fMask & MIIM_DATA)
+    {
+        pItem->m_data = (LPCSTR)lpmi->dwItemData;
+    }
+    if (::IsWindow(m_hWnd) && ::IsWindowVisible(m_hWnd))
+        InvalidateScrollArea();
+    return TRUE;
 }
 
-BOOL CMenu::GetMenuItemInfo(UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi)
+BOOL CMenu::GetMenuItemInfo(UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi)
 {
-    if (_IsGoodcbSizePtr(lpmi))
+    if (!_IsGoodcbSizePtr(lpmi))
+        return FALSE;
+    SMenuItem *pItem = nullptr;
+    if (!fByPosition)
     {
-        SMenuItem *pItem = nullptr;
-        if (!fByPosition)
-        {
-            pItem = FindItem(item);
-        }
-        else if (item < m_lsMenuItem.size())
-            pItem = &m_lsMenuItem[item];
+        pItem = FindItem(item);
+    }
+    else if (item < m_lsMenuItem.size())
+    {
+        pItem = &m_lsMenuItem[item];
+    }
+    if (!pItem)
+        return FALSE;
 
-        if (pItem)
+    if (lpmi->fMask & (MIIM_FTYPE | MIIM_TYPE))
+    {
+        if (pItem->IsSeparator())
         {
-            if (lpmi->fMask & (MIIM_FTYPE | MIIM_TYPE))
-            {
-                lpmi->fType = pItem->IsSeparator() ? MF_SEPARATOR : MF_STRING;
-            }
-            if (lpmi->fMask & MIIM_STATE)
-            {
-                lpmi->fState = pItem->m_uMenuFlag;
-            }
-            if (lpmi->fMask & MIIM_ID)
-            {
-                lpmi->wID = pItem->m_id;
-            }
-            if (lpmi->fMask & MIIM_STRING)
-            {
-                if (lpmi->cch < pItem->m_strTitle.size())
-                {
-                    lpmi->cch = pItem->m_strTitle.size();
-                    return FALSE;
-                }
-                lpmi->cch = pItem->m_strTitle.size();
-                strcpy(lpmi->dwTypeData, pItem->m_strTitle.c_str());
-            }
-            if (lpmi->fMask & MIIM_SUBMENU)
-            {
-                CMenu *subMenu = pItem->GetSubMenu();
-                if (subMenu)
-                    lpmi->hSubMenu = subMenu->GetHMenu();
-                else
-                    lpmi->hSubMenu = 0;
-            }
-            if (lpmi->fMask & MIIM_DATA)
-            {
-                lpmi->dwItemData = (ULONG_PTR)pItem->m_data;
-            }
-            return TRUE;
+            lpmi->fType = MFT_SEPARATOR;
+        }
+        else
+        {
+            lpmi->fType = pItem->m_uMenuFlag & (MF_BITMAP | MF_MENUBARBREAK | MF_MENUBREAK | MF_OWNERDRAW | MFT_RADIOCHECK);
         }
     }
-    return FALSE;
+    if (lpmi->fMask & MIIM_STATE)
+    {
+        lpmi->fState = pItem->m_uMenuFlag & MENU_STATE_MASK;
+    }
+    if (lpmi->fMask & MIIM_ID)
+    {
+        lpmi->wID = pItem->m_id;
+    }
+    BOOL bRet = TRUE;
+    bool bRaw = pItem->IsOwnerDraw() || (pItem->m_uMenuFlag & MF_BITMAP) != 0;
+    bool bNeedString = (lpmi->fMask & MIIM_STRING) != 0 || ((lpmi->fMask & MIIM_TYPE) != 0 && !bRaw && !pItem->IsSeparator());
+    if (bNeedString)
+    {
+        size_t len = pItem->m_strTitle.size();
+        if (!lpmi->dwTypeData || lpmi->cch < len + 1)
+        {
+            lpmi->cch = (UINT)(len + 1);
+            bRet = FALSE;
+        }
+        else
+        {
+            lpmi->cch = (UINT)len;
+            memcpy(lpmi->dwTypeData, pItem->m_strTitle.c_str(), len + 1);
+        }
+    }
+    if (lpmi->fMask & MIIM_SUBMENU)
+    {
+        CMenu *subMenu = pItem->GetSubMenu();
+        lpmi->hSubMenu = subMenu ? subMenu->GetHMenu() : 0;
+    }
+    if (lpmi->fMask & MIIM_DATA)
+    {
+        lpmi->dwItemData = (ULONG_PTR)pItem->m_data;
+    }
+    if (lpmi->fMask & MIIM_CHECKMARKS)
+    {
+        lpmi->hbmpChecked = 0;
+        lpmi->hbmpUnchecked = 0;
+    }
+    if (lpmi->fMask & MIIM_BITMAP)
+    {
+        lpmi->hbmpItem = 0;
+    }
+    return bRet;
 }
 
 BOOL CMenu::EnableMenuItem(UINT uIDEnableItem, UINT uEnable)
@@ -862,8 +1308,10 @@ BOOL CMenu::EnableMenuItem(UINT uIDEnableItem, UINT uEnable)
     SMenuItem *item = FindItem(uIDEnableItem, uEnable);
     if (item)
     {
-        UINT lastState = item->m_uMenuFlag;
-        item->ModifyMenuFlag(uEnable & 0b11);
+        UINT lastState = item->m_uMenuFlag & MFS_GRAYED;
+        /* 低两位是启用状态：MF_ENABLED=0 必须真正清除 MF_GRAYED/MF_DISABLED，
+         * 旧实现用 ModifyMenuFlag (|=) 永远无法把灰置项恢复可用。 */
+        item->m_uMenuFlag = (item->m_uMenuFlag & ~MFS_GRAYED) | (uEnable & MFS_GRAYED);
         return lastState;
     }
     return -1;
@@ -871,26 +1319,36 @@ BOOL CMenu::EnableMenuItem(UINT uIDEnableItem, UINT uEnable)
 
 BOOL CMenu::GetMenuInfo(LPMENUINFO lpMenuInfo)
 {
-    if (_IsGoodcbSizePtr(lpMenuInfo))
-    {
-        if (lpMenuInfo->fMask & MIM_MENUDATA)
-        {
-            lpMenuInfo->dwMenuData = m_dwMenuData;
-        }
-    }
-    return FALSE;
+    if (!_IsGoodcbSizePtr(lpMenuInfo))
+        return FALSE;
+    if (lpMenuInfo->fMask & MIM_MAXHEIGHT)
+        lpMenuInfo->cyMax = (UINT)m_cyMax;
+    if (lpMenuInfo->fMask & MIM_BACKGROUND)
+        lpMenuInfo->hbrBack = m_hbrBack;
+    if (lpMenuInfo->fMask & MIM_HELPID)
+        lpMenuInfo->dwContextHelpID = m_dwContextHelpId;
+    if (lpMenuInfo->fMask & MIM_MENUDATA)
+        lpMenuInfo->dwMenuData = m_dwMenuData;
+    if (lpMenuInfo->fMask & MIM_STYLE)
+        lpMenuInfo->dwStyle = m_dwMenuStyle;
+    return TRUE;
 }
 
 BOOL CMenu::SetMenuInfo(LPCMENUINFO lpMenuInfo)
 {
-    if (_IsGoodcbSizePtr(lpMenuInfo))
-    {
-        if (lpMenuInfo->fMask & MIM_MENUDATA)
-        {
-            m_dwMenuData = lpMenuInfo->dwMenuData;
-        }
-    }
-    return FALSE;
+    if (!_IsGoodcbSizePtr(lpMenuInfo))
+        return FALSE;
+    if (lpMenuInfo->fMask & MIM_MAXHEIGHT)
+        m_cyMax = (int)lpMenuInfo->cyMax;
+    if (lpMenuInfo->fMask & MIM_BACKGROUND)
+        m_hbrBack = lpMenuInfo->hbrBack;
+    if (lpMenuInfo->fMask & MIM_HELPID)
+        m_dwContextHelpId = lpMenuInfo->dwContextHelpID;
+    if (lpMenuInfo->fMask & MIM_MENUDATA)
+        m_dwMenuData = lpMenuInfo->dwMenuData;
+    if (lpMenuInfo->fMask & MIM_STYLE)
+        m_dwMenuStyle = lpMenuInfo->dwStyle;
+    return TRUE;
 }
 
 SIZE CMenu::CalcMenuSize()
@@ -918,25 +1376,41 @@ void CMenu::InvalidateItem(int iItem)
 
 BOOL CMenu::GetItemRect(int iItem, RECT *prc) const
 {
-    if (iItem < 0 || iItem >= (int)m_lsMenuItem.size())
+    if (!prc || iItem < 0 || iItem >= (int)m_lsMenuItem.size())
         return FALSE;
-    GetClientRect(m_hWnd, prc);
+    if (!GetClientRect(m_hWnd, prc))
+        return FALSE;
 
+    int top = GetContentTop() - m_iScrollOffset;
     for (int i = 0; i < iItem; i++)
     {
-        prc->top += m_lsMenuItem[i].m_size.cy;
+        top += m_lsMenuItem[i].m_size.cy;
     }
-    prc->bottom = prc->top + m_lsMenuItem[iItem].m_size.cy;
+    prc->top = top;
+    prc->bottom = top + m_lsMenuItem[iItem].m_size.cy;
     return TRUE;
 }
 
 int CMenu::Pos2Item(POINT pt) const
 {
+    RECT rcClient;
+    if (!GetClientRect(m_hWnd, &rcClient))
+        return -1;
+    if (pt.x < rcClient.left || pt.x >= rcClient.right)
+        return -1;
+    int contentTop = GetContentTop();
+    if (pt.y < contentTop)
+        return -1;
+    if (m_bScrollable && pt.y >= contentTop + m_iContentHeight)
+        return -1;
+    int y = pt.y - contentTop + m_iScrollOffset;
+    if (y < 0)
+        return -1;
     int cy = 0;
     for (int i = 0; i < (int)m_lsMenuItem.size(); i++)
     {
         cy += m_lsMenuItem[i].m_size.cy;
-        if (pt.y < cy)
+        if (y < cy)
             return i;
     }
     return -1;
@@ -1000,10 +1474,12 @@ UINT CMenu::TrackPopupMenu(UINT flag, int x, int y, HWND hOwner, LPTPMPARAMS prc
 #endif //__ANDROID__
     if (!IsWindow(m_hWnd) || GetMenuItemCount() == 0)
         return 0;
-    if (!s_MenuData)
-        s_MenuData = new SMenuRunData(hOwner);
-
-    s_MenuData->m_prcRect = prcRect;
+    /* s_MenuData 是模态跟踪期间的运行期状态：已在跟踪时不覆盖，避免嵌套
+     * TrackPopupMenu 把外层的菜单栈/owner 改坏。 */
+    if (s_MenuData)
+        return 0;
+    s_MenuData = new SMenuRunData(hOwner);
+    s_MenuData->SetExcludeRect(prcRect);
 
     HWND hForeground = ::GetForegroundWindow();
     ShowMenu(flag, x, y);
@@ -1014,10 +1490,11 @@ UINT CMenu::TrackPopupMenu(UINT flag, int x, int y, HWND hOwner, LPTPMPARAMS prc
      * 点击外部时投递 WM_CANCELMODE。 */
     swinxBeginMenuTracking(m_hWnd);
 #endif
-    /* 菜单持有焦点，交互由窗口消息正常驱动；定时器只负责在 WaitMessage
-     * 阻塞期间周期性复查「菜单是否还是激活窗口」。不调用 SetCapture：
-     * 捕获会把鼠标移动全送到根菜单窗口，二级菜单就收不到 WM_MOUSEMOVE，
-     * 菜单项也就没有高亮。 */
+    /* 菜单不抢焦点：owner 窗口保持激活，鼠标事件按指针所在窗口直接派发，
+     * 菜单循环只做模态拦截与键盘转发。定时器用于在 WaitMessage 阻塞期间
+     * 周期性复查前台窗口是否仍是弹出前的 owner（macOS 另用于补发 hover）。
+     * 不调用 SetCapture：捕获会把鼠标移动全送到根菜单窗口，二级菜单就
+     * 收不到 WM_MOUSEMOVE，菜单项也就没有高亮。 */
     ::SetTimer(m_hWnd, TIMERID_MENU_POLL, TIMESPAN_MENU_POLL, NULL);
     RunMenu(hForeground);
     ::KillTimer(m_hWnd, TIMERID_MENU_POLL);
@@ -1028,32 +1505,89 @@ UINT CMenu::TrackPopupMenu(UINT flag, int x, int y, HWND hOwner, LPTPMPARAMS prc
     OnMenuEnd();
 
     int nRet = s_MenuData->GetCmdID();
+    HWND hOwnerFinal = s_MenuData->GetOwner();
 
     delete s_MenuData;
     s_MenuData = nullptr;
 
     if (flag & TPM_RETURNCMD)
     {
-        return nRet;
+        return (UINT)nRet;
     }
-    else
-    {
-        ::SendMessage(hOwner, WM_COMMAND, MAKEWPARAM(nRet, 0), 0);
-        return TRUE;
-    }
+    if (nRet != 0 && hOwnerFinal && ::IsWindow(hOwnerFinal))
+        ::SendMessage(hOwnerFinal, WM_COMMAND, MAKEWPARAM(nRet, 0), 0);
+    return TRUE;
 }
 
-/* 菜单窗保持创建时的样式（WS_EX_TOOLWINDOW）：override-redirect 才和输入法
- * 状态栏、候选窗同层，不会被它们压住。键盘焦点由平台层在窗口显示时交给根
- * 菜单（它按 IsMenu() 识别菜单窗），菜单因此能靠「失去焦点」感知用户点到了
- * 别的窗口——那类点击在 XWayland 的指针抓取下完全看不到（原生 Wayland 窗口
- * 的按键不会变成 X 事件）。子菜单在根菜单之后显示，平台层不会为它重复借焦点。
- */
+/* 菜单窗保持创建时的样式（WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE）：正文
+ * override-redirect 才和输入法状态栏、候选窗同层，不会被它们压住；SWP_NOACTIVATE
+ * 保证弹出时不激活菜单窗、不抢焦点，与 Win32 菜单行为一致（owner 窗口保持
+ * 前台/活动）。鼠标交互不依赖焦点；点到菜单外由平台层转成 WM_CANCELMODE 或
+ * 非菜单窗口的鼠标消息结束模态循环。 */
 void CMenu::ShowMenu(UINT uFlag, int x, int y)
 {
+    if (!s_MenuData)
+        return;
+    StopScrollRepeat();
+    ::KillTimer(m_hWnd, TIMERID_POPSUBMENU);
+    m_iHoverArrow = 0;
+    m_iWheelRemainder = 0;
+
     SendInitPopupMenu2Owner(0);
 
     SIZE szMenu = CalcMenuSize();
+    int totalHeight = szMenu.cy;
+
+    /* 菜单不能超出可用区域：先按屏幕（去掉 TPMPARAMS 排除的矩形）和
+     * MIM_MAXHEIGHT 计算高度上限，超出时启用滚动并留出上下箭头区。 */
+    POINT ptAnchor = { x, y };
+    HMONITOR hMon = ::MonitorFromPoint(ptAnchor, MONITOR_DEFAULTTONEAREST);
+    if (!hMon)
+        hMon = ::MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(MONITORINFO);
+    if (!hMon || !::GetMonitorInfo(hMon, &mi))
+    {
+        mi.rcMonitor.left = 0;
+        mi.rcMonitor.top = 0;
+        mi.rcMonitor.right = ::GetSystemMetrics(SM_CXSCREEN);
+        mi.rcMonitor.bottom = ::GetSystemMetrics(SM_CYSCREEN);
+        mi.rcWork = mi.rcMonitor;
+    }
+    RECT rcBase = (mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top) ? mi.rcWork : mi.rcMonitor;
+    RECT rcAvail = rcBase;
+    LPTPMPARAMS pExclude = s_MenuData->GetExcludeRect();
+    if (pExclude && pExclude->cbSize == sizeof(TPMPARAMS))
+    {
+        RECT rcTmp;
+        if (::SubtractRect(&rcTmp, &rcBase, &pExclude->rcExclude) && !::IsRectEmpty(&rcTmp))
+            rcAvail = rcTmp;
+    }
+    int maxHeight = rcAvail.bottom - rcAvail.top;
+    if (m_cyMax > 0 && maxHeight > m_cyMax)
+        maxHeight = m_cyMax;
+    if (maxHeight < 1)
+        maxHeight = totalHeight > 0 ? totalHeight : 1;
+
+    int arrowH = GetScrollArrowHeight();
+    bool bScrollable = totalHeight > maxHeight;
+    int contentHeight = totalHeight;
+    if (bScrollable)
+    {
+        contentHeight = maxHeight - 2 * arrowH;
+        if (contentHeight < 1)
+        {
+            /* 可用高度小到连两条箭头都放不下时退回整窗显示，至少保证能画出内容。 */
+            bScrollable = false;
+            contentHeight = maxHeight;
+        }
+    }
+    int winHeight = bScrollable ? contentHeight + 2 * arrowH : contentHeight;
+    m_bScrollable = bScrollable;
+    m_iScrollArrowH = bScrollable ? arrowH : 0;
+    m_iContentHeight = contentHeight;
+    m_iTotalHeight = totalHeight;
+    m_iScrollOffset = 0;
 
     if (uFlag & TPM_CENTERALIGN)
     {
@@ -1066,135 +1600,80 @@ void CMenu::ShowMenu(UINT uFlag, int x, int y)
 
     if (uFlag & TPM_VCENTERALIGN)
     {
-        y -= szMenu.cy / 2;
+        y -= winHeight / 2;
     }
     else if (uFlag & TPM_BOTTOMALIGN)
     {
-        y -= szMenu.cy;
+        y -= winHeight;
     }
 
-    HMONITOR hMor = MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTOPRIMARY);
-    MONITORINFO mi = {};
-    mi.cbSize = sizeof(MONITORINFO);
-    GetMonitorInfo(hMor, &mi);
-
-    RECT rcMenu{ x, y, x + szMenu.cx, y + szMenu.cy };
-    RECT rcInter;
-    RECT rcMointor = mi.rcMonitor;
-
-    if (s_MenuData->m_prcRect && (s_MenuData->m_prcRect->cbSize == sizeof(TPMPARAMS)))
+    const int subMenuOffset = 2;
+    if (m_pParent)
     {
-        SubtractRect(&rcMointor, &(mi.rcMonitor), &(s_MenuData->m_prcRect->rcExclude));
-    }
-
-    IntersectRect(&rcInter, &rcMenu, &rcMointor);
-
-    int subMenuOffset = 2;
-
-    if (EqualRect(&rcInter, &rcMenu))
-    {
-        if (m_pParent)
+        /* 子菜单挂到父窗口右侧，放不下才翻到左侧。 */
+        RECT rcParent;
+        if (::GetWindowRect(m_pParent->m_hWnd, &rcParent))
         {
-            RECT rcParent;
-            GetWindowRect(m_pParent->m_hWnd, &rcParent);
-            if (rcMenu.right > rcMointor.right)
-            {
-                x = x - szMenu.cx - (rcParent.right - rcParent.left) - subMenuOffset;
-                rcMenu.right = rcMenu.right - rcMenu.left + x;
-                rcMenu.left = x;
-            }
-            else
-            {
-                x = x + subMenuOffset;
-                rcMenu.right = rcMenu.right - rcMenu.left + x;
-                rcMenu.left = x;
-            }
-
-            int xOffset = 0, yOffset = 0;
-            if (rcMenu.left < rcMointor.left)
-                xOffset = rcMointor.left - rcMenu.left;
-            else if (rcMenu.right > rcMointor.right)
-                xOffset = rcMointor.right - rcMenu.right;
-            if (rcMenu.top < rcMointor.top)
-                yOffset = rcMointor.top - rcMenu.top;
-            else if (rcMenu.bottom > rcMointor.bottom)
-                yOffset = rcMointor.bottom - rcMenu.bottom;
-
-            ::OffsetRect(&rcMenu, xOffset, yOffset);
-        }
-        else
-        {
-            if (rcMenu.right > rcMointor.right)
-            {
-                x = x - szMenu.cx;
-                rcMenu.right = rcMenu.right - rcMenu.left + x;
-                rcMenu.left = x;
-            }
-            else
-            {
-                rcMenu.right = rcMenu.right - rcMenu.left + x;
-                rcMenu.left = x;
-            }
-
-            if (rcMenu.top < rcMointor.top)
-            {
-                y = y + szMenu.cy;
-                rcMenu.bottom = rcMenu.bottom - rcMenu.top + y;
-                rcMenu.top = y;
-            }
-            if (rcMenu.bottom > rcMointor.bottom)
-            {
-                y = y - szMenu.cy;
-                rcMenu.bottom = rcMenu.bottom - rcMenu.top + y;
-                rcMenu.top = y;
-            }
+            x = rcParent.right + subMenuOffset;
+            if (x + szMenu.cx > rcAvail.right)
+                x = rcParent.left - szMenu.cx - subMenuOffset;
         }
     }
     else
     {
-        // Partially outside the monitor: a sub menu that does not fit on the
-        // right flips to the left of its owner instead of being cut off (the
-        // status bar menu is opened at the bottom-right corner, where this is
-        // the common case), then the whole popup is clamped to the monitor.
-        if (m_pParent)
-        {
-            if (rcMenu.right > rcMointor.right)
-            {
-                RECT rcParent;
-                GetWindowRect(m_pParent->m_hWnd, &rcParent);
-                x = x - szMenu.cx - (rcParent.right - rcParent.left) - subMenuOffset;
-            }
-            else
-            {
-                x = x + subMenuOffset;
-            }
-        }
-        rcMenu.right = rcMenu.right - rcMenu.left + x;
-        rcMenu.left = x;
-
-        int xOffset = 0, yOffset = 0;
-        if (rcMenu.left < rcMointor.left)
-            xOffset = rcMointor.left - rcMenu.left;
-        else if (rcMenu.right > rcMointor.right)
-            xOffset = rcMointor.right - rcMenu.right;
-        if (rcMenu.top < rcMointor.top)
-            yOffset = rcMointor.top - rcMenu.top;
-        else if (rcMenu.bottom > rcMointor.bottom)
-            yOffset = rcMointor.bottom - rcMenu.bottom;
-        ::OffsetRect(&rcMenu, xOffset, yOffset);
+        if (x + szMenu.cx > rcAvail.right)
+            x -= szMenu.cx;
     }
+    if (x < rcAvail.left)
+        x = rcAvail.left;
+    if (x + szMenu.cx > rcAvail.right)
+        x = rcAvail.right - szMenu.cx;
+    if (x < rcAvail.left)
+        x = rcAvail.left;
 
-    SetWindowPos(m_hWnd, HWND_TOPMOST, rcMenu.left, rcMenu.top, szMenu.cx, szMenu.cy, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    if (y + winHeight > rcAvail.bottom)
+    {
+        if (m_pParent)
+            y = rcAvail.bottom - winHeight;
+        else
+            y -= winHeight;
+    }
+    if (y < rcAvail.top)
+        y = rcAvail.top;
+    if (y + winHeight > rcAvail.bottom)
+        y = rcAvail.bottom - winHeight;
+    if (y < rcAvail.top)
+        y = rcAvail.top;
+
+    ::SetWindowPos(m_hWnd, HWND_TOPMOST, x, y, szMenu.cx, winHeight, SWP_SHOWWINDOW | SWP_NOACTIVATE);
     s_MenuData->PushMenu(this);
+}
+
+void CMenu::OnExitMenu()
+{
+    StopScrollRepeat();
+    if (::IsWindow(m_hWnd))
+        ::KillTimer(m_hWnd, TIMERID_POPSUBMENU);
+    for (auto &item : m_lsMenuItem)
+        item.SetSelect(false);
+    m_iSelItem = -1;
+    m_iHoverArrow = 0;
+    m_iWheelRemainder = 0;
 }
 
 void CMenu::HideMenu(BOOL bUncheckParentItem)
 {
+    StopScrollRepeat();
+    if (::IsWindow(m_hWnd))
+        ::KillTimer(m_hWnd, TIMERID_POPSUBMENU);
+    m_iHoverArrow = 0;
+    m_iWheelRemainder = 0;
     if (IsWindowVisible(m_hWnd))
     {
         HideSubMenu();
         ShowWindow(m_hWnd, SW_HIDE);
-        s_MenuData->PopMenu();
+        if (s_MenuData)
+            s_MenuData->RemoveMenu(this);
         if (m_pParent)
         {
             m_pParent->OnSubMenuHided(bUncheckParentItem);
@@ -1206,13 +1685,6 @@ void CMenu::HideMenu(BOOL bUncheckParentItem)
         if (pItem)
             pItem->SetSelect(false);
         m_iSelItem = -1;
-    }
-    if (m_iHoverItem != -1)
-    {
-        SMenuItem *pItem = GetMenuItem(m_iHoverItem);
-        if (pItem)
-            pItem->SetHotItem(false);
-        m_iHoverItem = -1;
     }
 }
 
@@ -1245,20 +1717,16 @@ void CMenu::OnMenuEnd()
 void CMenu::RunMenu(HWND hRoot)
 {
     BOOL bMsgQuit(FALSE);
+    WPARAM wQuitCode = 0;
     HWND hCurMenu(0);
-    /* 根菜单是能拿键盘焦点的 override-redirect 窗口：弹出时由平台层直接
-     * XSetInputFocus 把焦点交给它，关闭时归还（平台层用 IsMenu() 识别菜单
-     * 窗，只给本次会话里第一个显示的菜单窗借焦点）。焦点在菜单手上时，用户
-     * 点到别的窗口——包括原生 Wayland 窗口——焦点都会被转走，菜单随即失去
-     * 前台状态。这是「点到菜单外」的原生信号，等价于 Windows 下菜单所在的
-     * 模态循环，不需要抓取指针，也不需要猜光标位置。子菜单不重复借焦点：
-     * 在主菜单与子菜单之间移动不会打断根菜单的焦点，因此不会误关菜单。 */
-    HWND hMenuRoot = hRoot;
-    if (!s_MenuData->m_lstMenu.empty())
-        hMenuRoot = s_MenuData->m_lstMenu.front()->m_hWnd;
-    /* 取焦点是异步的（要等服务器发 FocusIn），在菜单真的成为前台窗口之前
-     * 不能拿前台窗口做判据，否则菜单刚弹出就因为「前台还不是菜单」关掉自己。 */
-    BOOL bMenuActive = FALSE;
+    /* 菜单弹出不激活自身、也不抢输入焦点：Win32 的 TrackPopupMenu 运行期间
+     * owner 窗口仍是前台/活动窗口，菜单只负责模态拦截消息。因此以弹出前的
+     * 前台窗口 hRoot 为基准：运行中前台窗口一旦变化，说明用户点了别的窗口
+     * （或被别的应用拿走焦点），此时关闭菜单。点到本进程其它窗口由下面
+     * WM_LBUTTONDOWN 的 hwnd 判断处理；点到其它应用/桌面在 X11 上由平台层
+     * 的指针抓取转成 WM_CANCELMODE。cocoa 的 GetForegroundWindow 语义不同，
+     * 外部点击由平台事件监视投递 WM_CANCELMODE。 */
+    HWND hForegroundAnchor = (hRoot && ::IsWindow(hRoot)) ? hRoot : 0;
 
     if (s_MenuData->GetOwner())
         ::SendMessageA(s_MenuData->GetOwner(), WM_ENTERMENULOOP, 0, 0);
@@ -1271,19 +1739,15 @@ void CMenu::RunMenu(HWND hRoot)
         }
 
 #if !defined(__APPLE__)
-        /* cocoa 的 GetForegroundWindow 只返回本进程最上层窗口，菜单一显示
-         * 它就变成菜单窗口，用它判断会立刻退出菜单；非激活状态下的外部
-         * 点击改由平台事件监视处理。 */
-        HWND hForeground = ::GetForegroundWindow();
-        if (hForeground == hMenuRoot)
+        if (hForegroundAnchor)
         {
-            bMenuActive = TRUE;
-        }
-        else if (bMenuActive)
-        {
-            /* 焦点已经转到别的窗口：用户点到了菜单外面。 */
-            s_MenuData->ExitMenu(0);
-            break;
+            HWND hForeground = ::GetForegroundWindow();
+            if (hForeground != hForegroundAnchor)
+            {
+                /* 前台窗口已经变了：用户点到了菜单外面。 */
+                s_MenuData->ExitMenu(0);
+                break;
+            }
         }
 #endif
         MSG msg = {};
@@ -1302,8 +1766,9 @@ void CMenu::RunMenu(HWND hRoot)
             }
         }
 
-        /* 菜单持有焦点时，键盘消息会直接投递到菜单窗口；这里只做整体
-         * 拦截。ALT 单独按下按 Windows 的约定直接退出菜单。 */
+        /* 菜单不持有焦点，键盘消息仍先投递到 owner/前台窗口；这里只做整体
+         * 拦截（ALT 单独按下按 Windows 的约定直接退出菜单），随后再转发给
+         * 最上层菜单窗口处理菜单按键。 */
         if (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP || msg.message == WM_SYSKEYDOWN || msg.message == WM_SYSKEYUP)
         { // 拦截alt键
             if (msg.wParam == VK_MENU)
@@ -1338,30 +1803,11 @@ void CMenu::RunMenu(HWND hRoot)
                 s_MenuData->ExitMenu(0);
                 break;
             }
-            // 同步为 windows自身菜单形为
-            else
-            {
-                CMenu *pMenu = s_MenuData->SMenuFromHwnd(msg.hwnd);
-
-                SMenuItem *pItem = pMenu->GetMenuItem(pMenu->m_iSelItem);
-                if (pItem)
-                {
-                    if (CMenu *pHideMenu = pItem->GetSubMenu())
-                    {
-                        SMenuItem *pItem = pHideMenu->GetMenuItem(pHideMenu->m_iSelItem);
-                        if (pItem)
-                        {
-                            pHideMenu = pItem->GetSubMenu();
-                            if (pHideMenu)
-                                pHideMenu->HideMenu(TRUE);
-                        }
-                    }
-                }
-            }
         }
         else if (msg.message == WM_QUIT)
         {
             bMsgQuit = TRUE;
+            wQuitCode = msg.wParam;
         }
 
         // 移除消息队列中当前的消息。
@@ -1404,94 +1850,119 @@ void CMenu::RunMenu(HWND hRoot)
             break;
         }
     }
+    if (bMsgQuit)
+    {
+        /* 模态菜单循环消费掉 WM_QUIT 后必须重新投递，否则外层消息循环
+         * 永远收不到退出请求。 */
+        if (!s_MenuData->IsMenuExited())
+            s_MenuData->ExitMenu(0);
+        ::PostQuitMessage((int)wQuitCode);
+    }
     if (s_MenuData->GetOwner())
         ::SendMessageA(s_MenuData->GetOwner(), WM_EXITMENULOOP, 0, 0);
 }
 
 void CMenu::OnTimer(UINT_PTR timeID)
 {
+    if (timeID == TIMERID_MENU_SCROLL)
+    {
+        if (m_iScrollArrowPressed != 0 && ScrollItems(m_iScrollArrowPressed))
+        {
+            ::KillTimer(m_hWnd, TIMERID_MENU_SCROLL);
+            ::SetTimer(m_hWnd, TIMERID_MENU_SCROLL, TIMESPAN_SCROLL_REPEAT, NULL);
+        }
+        else
+        {
+            ::KillTimer(m_hWnd, TIMERID_MENU_SCROLL);
+            m_iScrollArrowPressed = 0;
+        }
+        return;
+    }
     if (timeID != TIMERID_POPSUBMENU)
     {
         SetMsgHandled(FALSE);
         return;
     }
-    KillTimer(m_hWnd, timeID);
+    ::KillTimer(m_hWnd, timeID);
     if (m_iSelItem != -1)
     {
-        PopupSubMenu(m_iSelItem, TRUE);
+        SMenuItem *pItem = GetMenuItem(m_iSelItem);
+        if (pItem && pItem->IsEnable() && pItem->GetSubMenu())
+            PopupSubMenu(m_iSelItem, TRUE);
     }
 }
 
 void CMenu::OnSubMenuHided(BOOL bUncheckItem)
 {
-    if (bUncheckItem)
+    if (bUncheckItem && m_iSelItem != -1)
     {
-        InvalidateItem(m_iSelItem);
+        int oldSel = m_iSelItem;
+        if (SMenuItem *pItem = GetMenuItem(oldSel))
+            pItem->SetSelect(false);
         m_iSelItem = -1;
+        InvalidateItem(oldSel);
+        NotifyMenuSelect(-1);
     }
 }
 
 void CMenu::PopupSubMenu(int iItem, BOOL bCheckFirstItem __attribute__((unused)))
 {
     SMenuItem *pItem = GetMenuItem(iItem);
-    if (!pItem)
+    if (!pItem || !pItem->IsEnable())
         return;
     CMenu *pSubMenu = pItem->GetSubMenu();
     if (!pSubMenu)
         return;
-    if (IsWindowVisible(pSubMenu->m_hWnd))
+    if (::IsWindowVisible(pSubMenu->m_hWnd))
         return;
-    pSubMenu->SendInitPopupMenu2Owner(0);
+    EnsureItemVisible(iItem);
+    pSubMenu->SendInitPopupMenu2Owner(iItem);
 
     RECT rcWnd;
-    GetWindowRect(m_hWnd, &rcWnd);
+    if (!::GetWindowRect(m_hWnd, &rcWnd))
+        return;
     RECT rcItem;
-    GetItemRect(iItem, &rcItem);
+    if (!GetItemRect(iItem, &rcItem))
+        return;
     POINT showpt;
-    showpt.x = rcWnd.right + 5, showpt.y = rcWnd.top + rcItem.top;
+    showpt.x = rcWnd.right;
+    showpt.y = rcWnd.top + rcItem.top;
     m_iSelItem = iItem;
     pSubMenu->ShowMenu(0, showpt.x, showpt.y);
-}
-
-BOOL CMenu::HoverItem(int iItem)
-{
-    if (iItem == m_iHoverItem)
-        return TRUE;
-    if (SMenuItem *pItem = GetMenuItem(m_iHoverItem))
-    {
-        pItem->SetHotItem(false);
-        InvalidateItem(iItem);
-    }
-    m_iHoverItem = iItem;
-    if (SMenuItem *pItem = GetMenuItem(iItem))
-    {
-        pItem->SetHotItem(true);
-    }
-    return TRUE;
 }
 
 BOOL CMenu::SelectItem(int iItem)
 {
     if (iItem == m_iSelItem)
         return TRUE;
-    if (SMenuItem *pItem = GetMenuItem(m_iSelItem))
+    if (m_iSelItem != -1)
     {
-        pItem->SetSelect(FALSE);
-        InvalidateItem(m_iSelItem);
-        if (pItem->GetSubMenu())
+        if (SMenuItem *pItem = GetMenuItem(m_iSelItem))
         {
-            pItem->GetSubMenu()->HideMenu(FALSE);
+            pItem->SetSelect(FALSE);
+            InvalidateItem(m_iSelItem);
+            if (CMenu *pSub = pItem->GetSubMenu())
+                pSub->HideMenu(FALSE);
         }
     }
+    ::KillTimer(m_hWnd, TIMERID_POPSUBMENU);
     m_iSelItem = iItem;
-    if (SMenuItem *pItem = GetMenuItem(iItem))
+    if (m_iSelItem != -1)
     {
-        pItem->SetSelect(TRUE);
-        InvalidateItem(iItem);
-        if (pItem->GetSubMenu())
+        if (SMenuItem *pItem = GetMenuItem(m_iSelItem))
         {
-            KillTimer(m_hWnd, TIMERID_POPSUBMENU);
-            SetTimer(m_hWnd, TIMERID_POPSUBMENU, TIMESPAN_PUPUPSUBMENU, nullptr);
+            pItem->SetSelect(TRUE);
+            if (m_bScrollable)
+                EnsureItemVisible(m_iSelItem);
+            InvalidateItem(m_iSelItem);
+            if (pItem->GetSubMenu())
+            {
+                ::SetTimer(m_hWnd, TIMERID_POPSUBMENU, TIMESPAN_PUPUPSUBMENU, nullptr);
+            }
+        }
+        else
+        {
+            m_iSelItem = -1;
         }
     }
     NotifyMenuSelect(m_iSelItem);
@@ -1520,6 +1991,11 @@ void CMenu::NotifyMenuSelect(int iItem)
 
 void CMenu::OnKeyDown(UINT nChar, UINT nRepCnt __attribute__((unused)), UINT nFlags __attribute__((unused)))
 {
+    if (!s_MenuData)
+    {
+        SetMsgHandled(FALSE);
+        return;
+    }
     switch (nChar)
     {
     case VK_UP:
@@ -1532,17 +2008,78 @@ void CMenu::OnKeyDown(UINT nChar, UINT nRepCnt __attribute__((unused)), UINT nFl
         }
     }
     break;
+    case VK_HOME:
+    case VK_END:
+    {
+        int count = GetMenuItemCount();
+        int nextItem = -1;
+        if (nChar == VK_HOME)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                SMenuItem *pItem = GetMenuItem(i);
+                if (pItem && pItem->IsEnable() && !pItem->IsSeparator())
+                {
+                    nextItem = i;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            for (int i = count - 1; i >= 0; i--)
+            {
+                SMenuItem *pItem = GetMenuItem(i);
+                if (pItem && pItem->IsEnable() && !pItem->IsSeparator())
+                {
+                    nextItem = i;
+                    break;
+                }
+            }
+        }
+        if (nextItem != -1)
+            SelectItem(nextItem);
+    }
+    break;
+    case VK_PRIOR:
+    case VK_NEXT:
+    {
+        if (ScrollPage(nChar == VK_PRIOR ? -1 : 1) && m_bScrollable)
+        {
+            int contentStart = m_iScrollOffset;
+            int contentEnd = contentStart + m_iContentHeight;
+            int y = 0;
+            int target = -1;
+            for (int i = 0; i < (int)m_lsMenuItem.size(); i++)
+            {
+                int h = m_lsMenuItem[i].m_size.cy;
+                if (y + h > contentStart && y < contentEnd && m_lsMenuItem[i].IsEnable() &&
+                    !m_lsMenuItem[i].IsSeparator())
+                {
+                    target = i;
+                    break;
+                }
+                y += h;
+            }
+            if (target != -1)
+                SelectItem(target);
+        }
+    }
+    break;
     case VK_RETURN:
         if (m_iSelItem != -1)
         {
-            CMenu *pSubMenu = m_lsMenuItem[m_iSelItem].GetSubMenu();
-            if (pSubMenu)
+            SMenuItem *pSel = GetMenuItem(m_iSelItem);
+            if (pSel && pSel->IsEnable() && !pSel->IsSeparator())
             {
-                PopupSubMenu(m_iSelItem, TRUE);
-            }
-            else
-            {
-                CMenu::EndMenu(m_lsMenuItem[m_iSelItem].m_id);
+                if (pSel->GetSubMenu())
+                {
+                    PopupSubMenu(m_iSelItem, TRUE);
+                }
+                else
+                {
+                    CMenu::EndMenu(pSel->m_id);
+                }
             }
         }
         break;
@@ -1564,8 +2101,15 @@ void CMenu::OnKeyDown(UINT nChar, UINT nRepCnt __attribute__((unused)), UINT nFl
         }
         break;
     case VK_RIGHT:
-        KillTimer(m_hWnd, TIMERID_POPSUBMENU);
-        PopupSubMenu(m_iSelItem, TRUE);
+        if (m_iSelItem != -1)
+        {
+            SMenuItem *pSel = GetMenuItem(m_iSelItem);
+            if (pSel && pSel->IsEnable() && pSel->GetSubMenu())
+            {
+                ::KillTimer(m_hWnd, TIMERID_POPSUBMENU);
+                PopupSubMenu(m_iSelItem, TRUE);
+            }
+        }
         break;
     default:
         SetMsgHandled(FALSE);
@@ -1580,59 +2124,147 @@ void CMenu::OnPaint(HDC hdc)
     PAINTSTRUCT ps;
     hdc = BeginPaint(m_hWnd, &ps);
 
-    HDC memdc = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, rcWnd.right - rcWnd.left, rcWnd.bottom - rcWnd.top);
-    HGDIOBJ oldBmp = SelectObject(memdc, bmp);
+    int width = rcWnd.right - rcWnd.left;
+    int height = rcWnd.bottom - rcWnd.top;
+    if (width > 0 && height > 0)
+    {
+        HDC memdc = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, width, height);
+        HGDIOBJ oldBmp = SelectObject(memdc, bmp);
 
-    // 绘制默认背景
-    int save = SaveDC(memdc);
-    HBRUSH hbr = CreateSolidBrush(RGB_MENU_BK);
-    FillRect(memdc, &rcWnd, hbr);
-    // 绘制项
-    DrawItemLoop(memdc, rcWnd);
-    RestoreDC(memdc, save);
-    BitBlt(hdc, rcWnd.left, rcWnd.top, rcWnd.right - rcWnd.left, rcWnd.bottom - rcWnd.top, memdc, 0, 0, SRCCOPY);
+        HBRUSH hbr = CreateSolidBrush(RGB_MENU_BK);
+        FillRect(memdc, &rcWnd, hbr);
+        DeleteObject(hbr);
+        DrawItemLoop(memdc, rcWnd);
+        BitBlt(hdc, rcWnd.left, rcWnd.top, width, height, memdc, 0, 0, SRCCOPY);
 
-    SelectObject(memdc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(memdc);
+        SelectObject(memdc, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(memdc);
+    }
 
     EndPaint(m_hWnd, &ps);
 }
 
+void CMenu::OnLButtonDown(UINT nFlags __attribute__((unused)), POINT point)
+{
+    if (!m_bScrollable)
+        return;
+    int arrow = HitTestScrollArrow(point);
+    if (arrow == 0)
+        return;
+    int maxOffset = GetMaxScrollOffset();
+    bool bCanScroll = arrow < 0 ? (m_iScrollOffset > 0) : (m_iScrollOffset < maxOffset);
+    if (!bCanScroll)
+        return;
+    SelectItem(-1);
+    m_iHoverArrow = arrow;
+    ScrollItems(arrow);
+    StartScrollRepeat(arrow);
+    InvalidateScrollArea();
+}
+
 void CMenu::OnLButtonUp(UINT nFlags __attribute__((unused)), POINT point)
 {
-    int iItem = Pos2Item(point);
-
-    if (iItem != -1)
+    if (m_iScrollArrowPressed != 0 || HitTestScrollArrow(point) != 0)
     {
-        CMenu *pChildMenu = m_lsMenuItem[iItem].GetSubMenu();
-
-        if (m_lsMenuItem[iItem].IsEnable() && pChildMenu == nullptr)
-            CMenu::EndMenu(m_lsMenuItem[iItem].m_id);
-        else if (pChildMenu)
-        {
-            KillTimer(m_hWnd, TIMERID_POPSUBMENU);
-            m_iSelItem = iItem;
-            PopupSubMenu(m_iSelItem, TRUE);
-        }
+        StopScrollRepeat();
+        m_iHoverArrow = HitTestScrollArrow(point);
+        InvalidateScrollArea();
+        return;
+    }
+    int iItem = Pos2Item(point);
+    if (iItem == -1)
+        return;
+    SMenuItem *pItem = GetMenuItem(iItem);
+    if (!pItem || !pItem->IsEnable() || pItem->IsSeparator())
+        return;
+    if (pItem->GetSubMenu())
+    {
+        SelectItem(iItem);
+        ::KillTimer(m_hWnd, TIMERID_POPSUBMENU);
+        PopupSubMenu(iItem, TRUE);
+    }
+    else
+    {
+        CMenu::EndMenu(pItem->m_id);
     }
 }
 
 void CMenu::OnMouseMove(UINT nFlags __attribute__((unused)), POINT point)
 {
+    if (m_bScrollable)
+    {
+        int arrow = HitTestScrollArrow(point);
+        if (arrow != 0)
+        {
+            if (m_iHoverArrow != arrow)
+            {
+                m_iHoverArrow = arrow;
+                InvalidateScrollArea();
+            }
+            if (m_iSelItem != -1)
+                SelectItem(-1);
+            return;
+        }
+        if (m_iHoverArrow != 0)
+        {
+            m_iHoverArrow = 0;
+            InvalidateScrollArea();
+        }
+    }
     int newitem = Pos2Item(point);
     SMenuItem *pItem = GetMenuItem(newitem);
-    if (pItem && pItem->IsEnable())
+    if (pItem && pItem->IsEnable() && !pItem->IsSeparator())
     {
-        HoverItem(newitem);
         SelectItem(newitem);
+    }
+    else if (m_iSelItem != -1)
+    {
+        SelectItem(-1);
     }
 }
 
 void CMenu::OnMouseLeave()
 {
-    HoverItem(-1);
+    if (m_iScrollArrowPressed != 0)
+        StopScrollRepeat();
+    if (m_iHoverArrow != 0)
+    {
+        m_iHoverArrow = 0;
+        InvalidateScrollArea();
+    }
+}
+
+BOOL CMenu::OnMouseWheel(UINT nFlags __attribute__((unused)), short zDelta, POINT pt __attribute__((unused)))
+{
+    if (!m_bScrollable || zDelta == 0)
+    {
+        SetMsgHandled(FALSE);
+        return FALSE;
+    }
+    m_iWheelRemainder += zDelta;
+    BOOL bScrolled = FALSE;
+    while (m_iWheelRemainder >= WHEEL_DELTA)
+    {
+        m_iWheelRemainder -= WHEEL_DELTA;
+        bScrolled = ScrollItems(-3) || bScrolled;
+    }
+    while (m_iWheelRemainder <= -WHEEL_DELTA)
+    {
+        m_iWheelRemainder += WHEEL_DELTA;
+        bScrolled = ScrollItems(3) || bScrolled;
+    }
+    return bScrolled;
+}
+
+void CMenu::OnDestroy()
+{
+    ::KillTimer(m_hWnd, TIMERID_POPSUBMENU);
+    ::KillTimer(m_hWnd, TIMERID_MENU_SCROLL);
+    m_iScrollArrowPressed = 0;
+    m_iHoverArrow = 0;
+    SetMsgHandled(FALSE);
 }
 
 BOOL CMenu::EndMenu(int nCmdId /*=0*/)
@@ -1640,7 +2272,11 @@ BOOL CMenu::EndMenu(int nCmdId /*=0*/)
     if (!s_MenuData)
         return FALSE;
     s_MenuData->ExitMenu(nCmdId);
-    ::PostMessage(s_MenuData->GetOwner(), WM_NULL, 0, 0);
+    HWND hOwner = s_MenuData->GetOwner();
+    if (hOwner && ::IsWindow(hOwner))
+        ::PostMessage(hOwner, WM_NULL, 0, 0);
+    else
+        ::PostThreadMessage(::GetCurrentThreadId(), WM_NULL, 0, 0);
     return TRUE;
 }
 
@@ -1700,6 +2336,7 @@ BOOL CMenu::DeleteMenu(UINT uPos, UINT uFlag)
         if (uPos < m_lsMenuItem.size())
         {
             m_lsMenuItem.erase(m_lsMenuItem.begin() + uPos);
+            return TRUE;
         }
     }
     else
@@ -1746,7 +2383,7 @@ BOOL CMenu::CheckMenuRadioItem(UINT idFirst, UINT idLast, UINT idCheck, UINT uFl
 
 void CMenu::SendInitPopupMenu2Owner(int idx)
 {
-    if (m_bMenuInitialized)
+    if (m_bMenuInitialized || !s_MenuData)
         return;
 
     if (::IsWindow(s_MenuData->GetOwner()))
@@ -1767,14 +2404,41 @@ BOOL CMenu::SetContextHelpId(DWORD dwId)
     return TRUE;
 }
 
-BOOL CMenu::InsertMenuItem(UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi)
+BOOL CMenu::InsertMenuItem(UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi)
 {
-    UINT uFlag = lpmi->fType;
+    if (!lpmi)
+        return FALSE;
+    UINT uFlag = (lpmi->fMask & (MIIM_FTYPE | MIIM_TYPE)) ? lpmi->fType : 0;
+    if ((lpmi->fMask & MIIM_SUBMENU) && lpmi->hSubMenu)
+        uFlag |= MF_POPUP;
     if (fByPosition)
         uFlag |= MF_BYPOSITION;
     else
         uFlag |= MF_BYCOMMAND;
-    return InsertMenu(item, uFlag, lpmi->wID, lpmi->dwTypeData);
+
+    LPCSTR lpString = nullptr;
+    LPCSTR lpData = nullptr;
+    if (lpmi->fMask & MIIM_STRING)
+    {
+        lpString = lpmi->dwTypeData;
+    }
+    else if ((lpmi->fMask & MIIM_TYPE) && lpmi->dwTypeData)
+    {
+        if (uFlag & (MF_BITMAP | MF_OWNERDRAW))
+            lpData = lpmi->dwTypeData;
+        else
+            lpString = lpmi->dwTypeData;
+    }
+
+    UINT_PTR uIDNewItem = (uFlag & MF_POPUP) ? (UINT_PTR)lpmi->hSubMenu : (UINT_PTR)lpmi->wID;
+    SMenuItem *pItem = InsertItemInternal(item, uFlag, uIDNewItem, lpString, lpData);
+    if (!pItem)
+        return FALSE;
+    if (lpmi->fMask & MIIM_STATE)
+        pItem->m_uMenuFlag = (pItem->m_uMenuFlag & ~MENU_STATE_MASK) | (lpmi->fState & MENU_STATE_MASK);
+    if (lpmi->fMask & MIIM_DATA)
+        pItem->m_data = (LPCSTR)lpmi->dwItemData;
+    return TRUE;
 }
 
 void CMenu::DestroyMenu()
@@ -1828,6 +2492,8 @@ BOOL WINAPI DestroyMenu(HMENU hMenu)
     if (!IsMenu(hMenu))
         return FALSE;
     CMenu *pMenu = (CMenu *)GetWindowLongPtr(hMenu, GWL_OPAQUE);
+    if (!pMenu)
+        return FALSE;
     pMenu->DestroyMenu();
     delete pMenu;
     return TRUE;
@@ -2000,7 +2666,7 @@ UINT WINAPI TrackPopupMenuEx(HMENU hMenu, UINT uFlags, int x, int y, HWND hWnd, 
 
 BOOL WINAPI GetMenuInfo(HMENU hMenu, LPMENUINFO lpMenuInfo)
 {
-    if (lpMenuInfo && !IsMenu(hMenu))
+    if (!lpMenuInfo || !IsMenu(hMenu))
         return FALSE;
     CMenu *pMenu = (CMenu *)GetWindowLongPtr(hMenu, GWL_OPAQUE);
     if (pMenu)
@@ -2012,7 +2678,7 @@ BOOL WINAPI GetMenuInfo(HMENU hMenu, LPMENUINFO lpMenuInfo)
 
 BOOL WINAPI SetMenuInfo(HMENU hMenu, LPCMENUINFO lpMenuInfo)
 {
-    if (lpMenuInfo && !IsMenu(hMenu))
+    if (!lpMenuInfo || !IsMenu(hMenu))
         return FALSE;
     CMenu *pMenu = (CMenu *)GetWindowLongPtr(hMenu, GWL_OPAQUE);
     if (pMenu)
@@ -2093,7 +2759,7 @@ BOOL WINAPI InsertMenuW(HMENU hMenu, UINT uPosition, UINT uFlags, UINT_PTR uIDNe
     }
 }
 
-BOOL WINAPI SetMenuItemInfoA(HMENU hMenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi)
+BOOL WINAPI SetMenuItemInfoA(HMENU hMenu, UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi)
 {
     if (!IsMenu(hMenu))
         return FALSE;
@@ -2105,7 +2771,7 @@ BOOL WINAPI SetMenuItemInfoA(HMENU hMenu, UINT item, BOOL fByPosition, LPCMENUIT
     return FALSE;
 }
 
-BOOL WINAPI GetMenuItemInfoA(HMENU hMenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi)
+BOOL WINAPI GetMenuItemInfoA(HMENU hMenu, UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi)
 {
     if (!IsMenu(hMenu))
         return FALSE;
@@ -2117,7 +2783,7 @@ BOOL WINAPI GetMenuItemInfoA(HMENU hMenu, UINT item, BOOL fByPosition, LPCMENUIT
     return FALSE;
 }
 
-BOOL WINAPI InsertMenuItemA(HMENU hMenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi)
+BOOL WINAPI InsertMenuItemA(HMENU hMenu, UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi)
 {
     if (!IsMenu(hMenu))
         return FALSE;
@@ -2129,64 +2795,126 @@ BOOL WINAPI InsertMenuItemA(HMENU hMenu, UINT item, BOOL fByPosition, LPCMENUITE
     return FALSE;
 }
 
-BOOL WINAPI SetMenuItemInfoW(HMENU hMenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOW lpmi)
+BOOL WINAPI SetMenuItemInfoW(HMENU hMenu, UINT item, UINT fByPosition, LPCMENUITEMINFOW lpmi)
 {
-    if (lpmi->fMask & MIIM_STRING)
+    if (!lpmi)
+        return FALSE;
+    bool bString = (lpmi->fMask & MIIM_STRING) != 0 || ((lpmi->fMask & MIIM_TYPE) != 0 && !(lpmi->fType & (MF_BITMAP | MF_OWNERDRAW)));
+    if (bString)
     {
         std::string str;
-        tostring(lpmi->dwTypeData, lpmi->cch, str);
+        if (lpmi->dwTypeData)
+            tostring(lpmi->dwTypeData, lpmi->cch > 0 ? (int)lpmi->cch : -1, str);
         MENUITEMINFOA info = *(MENUITEMINFOA *)lpmi;
+        info.cbSize = sizeof(info);
         info.dwTypeData = (LPSTR)str.c_str();
+        info.cch = (UINT)str.size();
         return SetMenuItemInfoA(hMenu, item, fByPosition, &info);
     }
     else
     {
-        return SetMenuItemInfoA(hMenu, item, fByPosition, (LPMENUITEMINFOA)lpmi);
+        return SetMenuItemInfoA(hMenu, item, fByPosition, (MENUITEMINFOA *)lpmi);
     }
 }
 
-BOOL WINAPI GetMenuItemInfoW(HMENU hMenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOW lpmi)
+BOOL WINAPI GetMenuItemInfoW(HMENU hMenu, UINT item, UINT fByPosition, LPCMENUITEMINFOW lpmi)
 {
-    MENUITEMINFOA info = *(MENUITEMINFOA *)lpmi;
-    char *buf = nullptr;
-    if (info.fMask & MIIM_STRING)
+    if (!lpmi || lpmi->cbSize != sizeof(MENUITEMINFOW))
+        return FALSE;
+    MENUITEMINFOA info = {};
+    info.cbSize = sizeof(MENUITEMINFOA);
+    info.fMask = lpmi->fMask;
+    info.fType = lpmi->fType;
+    info.fState = lpmi->fState;
+    info.wID = lpmi->wID;
+    info.hSubMenu = lpmi->hSubMenu;
+    info.hbmpChecked = lpmi->hbmpChecked;
+    info.hbmpUnchecked = lpmi->hbmpUnchecked;
+    info.dwItemData = lpmi->dwItemData;
+    info.hbmpItem = lpmi->hbmpItem;
+
+    LPWSTR wbuf = lpmi->dwTypeData;
+    UINT wcch = lpmi->cch;
+    bool bNeedString = (lpmi->fMask & MIIM_STRING) != 0 || ((lpmi->fMask & MIIM_TYPE) != 0 && !(lpmi->fType & (MF_BITMAP | MF_OWNERDRAW)));
+    std::vector<char> buf;
+    if (bNeedString)
     {
-        buf = new char[lpmi->cch * 4];
-        info.cch = lpmi->cch * 4;
-        info.dwTypeData = buf;
+        MENUITEMINFOA probe = info;
+        probe.fMask = MIIM_STRING;
+        probe.dwTypeData = nullptr;
+        probe.cch = 0;
+        /* 先用空缓冲区查询 ASCII 长度（失败时 cch 返回所需大小，含结尾 0）。 */
+        GetMenuItemInfoA(hMenu, item, fByPosition, &probe);
+        UINT need = probe.cch > 0 ? probe.cch : 1;
+        buf.resize(need);
+        info.dwTypeData = buf.data();
+        info.cch = need;
     }
     BOOL ret = GetMenuItemInfoA(hMenu, item, fByPosition, &info);
-    *lpmi = *(MENUITEMINFOW *)&info;
-    if (info.fMask & MIIM_STRING)
+
+    const UINT mask = lpmi->fMask;
+    if (mask & (MIIM_FTYPE | MIIM_TYPE))
+        lpmi->fType = info.fType;
+    if (mask & MIIM_STATE)
+        lpmi->fState = info.fState;
+    if (mask & MIIM_ID)
+        lpmi->wID = info.wID;
+    if (mask & MIIM_SUBMENU)
+        lpmi->hSubMenu = info.hSubMenu;
+    if (mask & MIIM_CHECKMARKS)
+    {
+        lpmi->hbmpChecked = info.hbmpChecked;
+        lpmi->hbmpUnchecked = info.hbmpUnchecked;
+    }
+    if (mask & MIIM_DATA)
+        lpmi->dwItemData = info.dwItemData;
+    if (mask & MIIM_BITMAP)
+        lpmi->hbmpItem = info.hbmpItem;
+
+    if (bNeedString)
     {
         if (ret)
         {
             std::wstring wstr;
-            towstring(buf, -1, wstr);
-            if (lpmi->cch >= wstr.size())
+            towstring(info.dwTypeData, -1, wstr);
+            if (wbuf && wcch >= wstr.size() + 1)
             {
-                lpmi->cch = wstr.size();
-                wcscpy(lpmi->dwTypeData, wstr.c_str());
+                wcscpy(wbuf, wstr.c_str());
+                lpmi->cch = (UINT)wstr.size();
+            }
+            else
+            {
+                lpmi->cch = (UINT)(wstr.size() + 1);
+                ret = FALSE;
             }
         }
-        delete[] buf;
+        else
+        {
+            lpmi->cch = info.cch;
+        }
     }
     return ret;
 }
 
-BOOL WINAPI InsertMenuItemW(HMENU hMenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOW lpmi)
+BOOL WINAPI InsertMenuItemW(HMENU hMenu, UINT item, UINT fByPosition, LPCMENUITEMINFOW lpmi)
 {
-    if (lpmi->fMask & MIIM_STRING)
+    if (!lpmi)
+        return FALSE;
+    bool bString = (lpmi->fMask & MIIM_STRING) != 0 || ((lpmi->fMask & MIIM_TYPE) != 0 && !(lpmi->fType & (MF_BITMAP | MF_OWNERDRAW)));
+    if (bString)
     {
         std::string str;
-        tostring(lpmi->dwTypeData, lpmi->cch, str);
+        if (lpmi->dwTypeData)
+            tostring(lpmi->dwTypeData, lpmi->cch > 0 ? (int)lpmi->cch : -1, str);
         MENUITEMINFOA info = *(MENUITEMINFOA *)lpmi;
+        info.cbSize = sizeof(info);
         info.dwTypeData = (LPSTR)str.c_str();
+        info.cch = (UINT)str.size();
         return InsertMenuItemA(hMenu, item, fByPosition, &info);
     }
     else
     {
-        return InsertMenuItemA(hMenu, item, fByPosition, (LPMENUITEMINFOA)lpmi);
+        return InsertMenuItemA(hMenu, item, fByPosition, (MENUITEMINFOA *)lpmi);
     }
 }
 

@@ -97,22 +97,22 @@ extern "C"
     UINT WINAPI GetMenuItemID(HMENU hMenu, int nPos);
 
     WINUSERAPI
-    BOOL WINAPI InsertMenuItemA(HMENU hmenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi);
+    BOOL WINAPI InsertMenuItemA(HMENU hmenu, UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi);
 
     WINUSERAPI
-    BOOL WINAPI SetMenuItemInfoA(HMENU hmenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi);
+    BOOL WINAPI SetMenuItemInfoA(HMENU hmenu, UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi);
 
     WINUSERAPI
-    BOOL WINAPI GetMenuItemInfoA(HMENU hmenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOA lpmi);
+    BOOL WINAPI GetMenuItemInfoA(HMENU hmenu, UINT item, UINT fByPosition, LPCMENUITEMINFOA lpmi);
 
     WINUSERAPI
-    BOOL WINAPI InsertMenuItemW(HMENU hmenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOW lpmi);
+    BOOL WINAPI InsertMenuItemW(HMENU hmenu, UINT item, UINT fByPosition, LPCMENUITEMINFOW lpmi);
 
     WINUSERAPI
-    BOOL WINAPI SetMenuItemInfoW(HMENU hmenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOW lpmi);
+    BOOL WINAPI SetMenuItemInfoW(HMENU hmenu, UINT item, UINT fByPosition, LPCMENUITEMINFOW lpmi);
 
     WINUSERAPI
-    BOOL WINAPI GetMenuItemInfoW(HMENU hmenu, UINT item, BOOL fByPosition, LPCMENUITEMINFOW lpmi);
+    BOOL WINAPI GetMenuItemInfoW(HMENU hmenu, UINT item, UINT fByPosition, LPCMENUITEMINFOW lpmi);
 
     WINUSERAPI
     int WINAPI GetMenuItemCount(HMENU hMenu);

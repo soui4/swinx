@@ -1041,7 +1041,7 @@
     if (uMsg == WM_MOUSEWHEEL)                                                                                                   \
     {                                                                                                                            \
         SetMsgHandled(TRUE);                                                                                                     \
-        lResult = (LRESULT)func((UINT)LOWORD(wParam), (short)HIWORD(wParam), POINT(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))); \
+        lResult = (LRESULT)func((UINT)LOWORD(wParam), (short)HIWORD(wParam), POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}); \
         if (IsMsgHandled())                                                                                                      \
             return TRUE;                                                                                                         \
     }

@@ -1422,88 +1422,75 @@ static BOOL isOverrideRedirectStyle(DWORD dwExStyle)
     return (dwExStyle & WS_EX_TOOLWINDOW) != 0;
 }
 
-/* 弹出菜单的键盘焦点得自己拿：菜单是 override-redirect 窗口，窗口管理器
- * 既不管理它，也就不会给它焦点。客户端直接 XSetInputFocus 就够了（实测
- * mutter 不会覆盖 override-redirect 窗口的焦点），拿到焦点之后：
+/* 弹出菜单不抢键盘焦点：Win32 的 TrackPopupMenu 是「菜单不激活自身」的
+ * 模态循环，owner 窗口保持前台/活动状态，菜单只捕获鼠标/键盘消息；如果
+ * 这里用 XSetInputFocus 把焦点交给菜单窗口，owner 会收到 WM_ACTIVATE
+ * (WA_INACTIVE)，输入法上下文、宿主窗口激活状态、其它应用焦点都会被
+ * 打断（多数窗口管理器还会把焦点窗标题栏画成非激活色），与 Win32 行为不符。
  *
- *  - 用户点击别的窗口（包括原生 Wayland 窗口）时焦点会被转走，菜单收到
- *    FocusOut —— 这就是「点到菜单外」的原生信号，XWayland 的指针抓取看不到
- *    那类点击；
- *  - 菜单关闭时把焦点还给原来的窗口：焦点是借来的，窗口管理器不知道，
- *    不会替我们恢复。
+ * 菜单窗是 override-redirect 窗口，不调用 XSetInputFocus 时窗口管理器本来
+ * 就不会给它焦点；鼠标事件仍按指针所在窗口正常投递，所以菜单项的悬停、
+ * 点击、滚轮和子菜单都不需要焦点。唯一需要平台层补的是「点到菜单外」：
+ *   - 点到本进程的其它窗口：那些窗口本来就会收到 ButtonPress，菜单循环
+ *     看到 hwnd 不是菜单窗就结束；
+ *   - 点到其它应用或桌面：在 root 上做 pointer grab（owner_events=True）。
+ *     属于本进程窗口的事件仍按原窗口正常派发（菜单/子菜单的 hover 和
+ *     点击不受影响），发给其它客户端的按键则以 root 为事件窗口到来，
+ *     我们把它转成 WM_CANCELMODE 结束菜单循环。与 Win32 菜单的鼠标捕获
+ *     一致，点到外面的那一下由菜单消费，不会漏给被点的窗口。
+ * 不 grab keyboard：键盘仍发给原本持有焦点的 owner 窗口，RunMenu 在模态
+ * 循环里把菜单相关的键盘消息转发给最上层菜单，和 Win32 菜单循环一致。
  *
  * 判断「是不是菜单」不需要额外的样式位：IsMenu() 直接按 swinx 的菜单窗口类
  * （WC_MENUA，即 "#32768"）判断，正是菜单模块自己的想法。
  */
-static HWND s_hPopupMenuFocus = 0;
-static xcb_window_t s_popupMenuPrevFocus = XCB_NONE;
+static HWND s_hMenuGrabRoot = 0;
+static BOOL s_bMenuPointerGrabbed = FALSE;
 
-/* 本次菜单会话里只有第一个显示出来的菜单窗（根菜单）去借焦点。子菜单显示
- * 时焦点已经在菜单手上，再借一次就是「从一个菜单窗转到另一个菜单窗」，前台
- * 窗口会短暂变化，RunMenu 会误以为用户点到了菜单外面。 */
-static BOOL shouldTakeMenuFocus(HWND hWnd)
+/* 本次菜单会话里只有第一个显示出来的菜单窗（根菜单）去抓指针；子菜单显示
+ * 时保持同一把抓取，隐藏子菜单不解抓取，根菜单隐藏时才还回去。 */
+static void beginMenuPointerGrab(SConnection *c, HWND hWnd)
 {
-    return s_hPopupMenuFocus == 0 && ::IsMenu(hWnd);
-}
-
-static xcb_window_t queryInputFocus(xcb_connection_t *conn)
-{
-    xcb_get_input_focus_reply_t *reply = xcb_get_input_focus_reply(conn, xcb_get_input_focus(conn), nullptr);
-    xcb_window_t focus = reply ? reply->focus : XCB_NONE;
-    free(reply);
-    return focus;
-}
-
-/* 记录弹出前的焦点窗口。必须在 map 之前调用：map 之后 swinx 自己可能已经
- * 把焦点设到菜单上（ShowWindow 的「自动激活顶层窗」），那时再读就只能读到
- * 菜单自己，关菜单时等于把焦点还给自己。 */
-static void rememberPopupMenuFocus(SConnection *c)
-{
-    xcb_window_t prev = queryInputFocus(c->connection);
-    /* PointerRoot / None / 根窗口都不代表某个真实持有输入的窗口，不值得还原。 */
-    if (prev == XCB_NONE || prev == XCB_INPUT_FOCUS_POINTER_ROOT || prev == XCB_INPUT_FOCUS_NONE
-        || prev == c->screen->root)
-        prev = XCB_NONE;
-    s_popupMenuPrevFocus = prev;
-}
-
-/* 菜单可见之后才能设焦点：XSetInputFocus 对未映射窗口会报 BadMatch。 */
-static void takePopupMenuFocus(SConnection *c, HWND hWnd)
-{
-    s_hPopupMenuFocus = hWnd;
-    xcb_set_input_focus(c->connection, XCB_INPUT_FOCUS_POINTER_ROOT, xcbFromHwnd(hWnd), XCB_CURRENT_TIME);
+    if (!::IsMenu(hWnd) || s_hMenuGrabRoot != 0)
+        return;
+    s_hMenuGrabRoot = hWnd;
+    if (!c || !c->connection || !c->screen)
+        return;
+    xcb_grab_pointer_cookie_t cookie = xcb_grab_pointer(
+        c->connection,
+        1, /* owner_events：属于本进程窗口的事件仍按原窗口派发 */
+        c->screen->root,
+        XCB_EVENT_MASK_BUTTON_PRESS,
+        XCB_GRAB_MODE_ASYNC,
+        XCB_GRAB_MODE_ASYNC,
+        XCB_NONE,
+        XCB_NONE,
+        XCB_CURRENT_TIME);
+    xcb_grab_pointer_reply_t *reply = xcb_grab_pointer_reply(c->connection, cookie, nullptr);
+    if (reply)
+    {
+        s_bMenuPointerGrabbed = (reply->status == XCB_GRAB_STATUS_SUCCESS);
+        if (!s_bMenuPointerGrabbed)
+            SLOG_STMI() << "menu pointer grab failed, status=" << reply->status;
+        free(reply);
+    }
     c->flush();
 }
 
-static void releasePopupMenuFocus(SConnection *c, HWND hWnd)
+static void endMenuPointerGrab(SConnection *c, HWND hWnd)
 {
-    if (s_hPopupMenuFocus != hWnd)
+    if (s_hMenuGrabRoot != hWnd)
         return;
-    s_hPopupMenuFocus = 0;
-    /* 焦点已经不在菜单上了：用户点了别的窗口，焦点是被对方拿走的，窗口
-     * 管理器也已经安排好，这时再「还原」等于把焦点抢回一个没人要的窗口，
-     * 用户刚点中的窗口反而丢掉键盘输入。 */
-    if (queryInputFocus(c->connection) != xcbFromHwnd(hWnd))
+    s_hMenuGrabRoot = 0;
+    if (s_bMenuPointerGrabbed)
     {
-        s_popupMenuPrevFocus = XCB_NONE;
-        return;
-    }
-    /* 只把焦点还回一个还在屏幕上的窗口，原窗口已经关掉就交给 X 的默认策略。 */
-    xcb_window_t target = XCB_NONE;
-    if (s_popupMenuPrevFocus != XCB_NONE)
-    {
-        xcb_get_window_attributes_reply_t *attrs = xcb_get_window_attributes_reply(
-            c->connection, xcb_get_window_attributes(c->connection, s_popupMenuPrevFocus), nullptr);
-        if (attrs)
+        s_bMenuPointerGrabbed = FALSE;
+        if (c && c->connection)
         {
-            if (attrs->map_state == XCB_MAP_STATE_VIEWABLE)
-                target = s_popupMenuPrevFocus;
-            free(attrs);
+            xcb_ungrab_pointer(c->connection, XCB_CURRENT_TIME);
+            c->flush();
         }
     }
-    s_popupMenuPrevFocus = XCB_NONE;
-    xcb_set_input_focus(c->connection, XCB_INPUT_FOCUS_POINTER_ROOT, target, XCB_CURRENT_TIME);
-    c->flush();
 }
 
 static void setMotifWindowFlags(SConnection *c, HWND hWnd, DWORD dwStyle, DWORD dwExStyle __attribute__((unused)))
@@ -1714,8 +1701,8 @@ void SConnection::OnWindowDestroy(HWND hWnd, _Window *wnd)
     }
 
     m_wndCursor.erase(hWnd);
-    /* 弹出菜单被销毁（而不是隐藏）时也要把借来的焦点还回去。 */
-    releasePopupMenuFocus(this, hWnd);
+    /* 弹出菜单被销毁（而不是隐藏）时也要释放菜单会话的指针抓取。 */
+    endMenuPointerGrab(this, hWnd);
     xcb_destroy_window(connection, xcbFromHwnd(hWnd));
     if (wnd->plat.cmap)
     {
@@ -1745,19 +1732,11 @@ void SConnection::SetWindowVisible(HWND hWnd, _Window *wndObj, BOOL bVisible, in
         if (wndObj->dwStyle & WS_VISIBLE)
             return; // already visible.
         RECT rc= wndObj->rc;
-        /* 菜单窗要拿键盘焦点，那是「点到菜单外」的原生信号来源，所以不能
-         * 按 SW_SHOWNOACTIVATE 声明成不接受输入。 */
-        BOOL bMenu = ::IsMenu(hWnd);
-        BOOL bTakeMenuFocus = shouldTakeMenuFocus(hWnd);
-        BOOL bActive = bMenu || (nCmdShow != SW_SHOWNOACTIVATE && nCmdShow != SW_SHOWNA);
+        /* 菜单窗不激活、不拿焦点：与 Win32 一致，owner 保持前台/活动状态。 */
+        BOOL bActive = (nCmdShow != SW_SHOWNOACTIVATE && nCmdShow != SW_SHOWNA);
         xcb_icccm_wm_hints_t hints = {};
         xcb_icccm_wm_hints_set_input(&hints, bActive);
         xcb_icccm_set_wm_hints(connection, xcbFromHwnd(hWnd), &hints);
-
-        if (bTakeMenuFocus)
-        {
-            rememberPopupMenuFocus(this);
-        }
         /* 最小尺寸要在 map 之前报给 WM：拖原生边框时它按这份 hints 卡住。
          * 窗口尺寸定稿（InitFromXml）之后才会走到 ShowWindow，此时取到的下限是准的。 */
         if (!(wndObj->dwStyle & WS_CHILD))
@@ -1775,18 +1754,17 @@ void SConnection::SetWindowVisible(HWND hWnd, _Window *wndObj, BOOL bVisible, in
             //to avoid the position might been changed by linux window manage, reset window pos again.
             SetWindowPos(hWnd,rc.left,rc.top);
         }
-        if (bTakeMenuFocus)
+        if (::IsMenu(hWnd))
         {
-            /* 必须 map 之后才拿焦点：XSetInputFocus 要求窗口已经可见，而
-             * override-redirect 窗口没有窗口管理器代劳。 */
-            takePopupMenuFocus(this, hWnd);
+            /* 菜单可见后再抓指针：抓取要绑在已映射的 root 上，且子菜单显示
+             * 时沿用根菜单那一把，只在根菜单首次显示时建立。 */
+            beginMenuPointerGrab(this, hWnd);
         }
     }
     else
     {
-        /* 先还焦点再 unmap：unmap 会让 X 服务器按 revert_to 把焦点改成
-         * PointerRoot，之后就没法判断「焦点是不是还在菜单上」了。 */
-        releasePopupMenuFocus(this, hWnd);
+        /* 隐藏根菜单时释放指针抓取；子菜单隐藏不动根菜单那一把。 */
+        endMenuPointerGrab(this, hWnd);
         xcb_unmap_window(connection, xcbFromHwnd(hWnd));
         wndObj->dwStyle &= ~WS_VISIBLE;
         if (!(wndObj->dwStyle & WS_CHILD))
@@ -3370,6 +3348,22 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         xcb_button_press_event_t *e2 = (xcb_button_press_event_t *)event;
         m_keyboard->onMouseEvent(e2->state);
         m_tsSelection = e2->time;
+        if (e2->event == screen->root && s_hMenuGrabRoot)
+        {
+            /* 菜单跟踪期间在 root 上抓到按键：事件目标不属于本进程，说明
+             * 用户点了菜单外的其它窗口/桌面。转成 WM_CANCELMODE 结束菜单
+             * 模态循环，但不改变输入焦点（菜单不应激活自身）。滚轮（4/5）
+             * 不算点击，直接忽略。非菜单跟踪期间的 root 事件照旧走下面的
+             * 通用鼠标消息路径。 */
+            if (e2->detail >= XCB_BUTTON_INDEX_1 && e2->detail <= XCB_BUTTON_INDEX_3)
+            {
+                pMsg = new Msg;
+                pMsg->hwnd = s_hMenuGrabRoot;
+                pMsg->message = WM_CANCELMODE;
+                pMsg->wParam = pMsg->lParam = 0;
+            }
+            break;
+        }
         if (e2->detail >= XCB_BUTTON_INDEX_1 && e2->detail <= XCB_BUTTON_INDEX_3)
         {
             pMsg = new Msg;
