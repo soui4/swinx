@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #import <objc/NSObjCRuntime.h>
 #include <mutex>
+#include "SwinxUtils.h"
 #include <algorithm>
 #include <MacTypes.h>
 #include <memory>
@@ -621,6 +622,11 @@ bool SConnection::TranslateMessage(const MSG *pMsg) {
 extern "C" BOOL EndMenu();
 
 void SConnection::updateMsgQueue(DWORD dwTimeout) {
+    // 检测外部程序对 NSPasteboard 的修改（changeCount 变化），
+    // 使 AddClipboardFormatListener / WM_CLIPBOARDUPDATE 在 macOS 上生效。
+    // 放在获取 m_mutex 之前：通知会 PostMessage -> postMsg 再次锁定 m_mutex。
+    if (m_clipboard)
+        m_clipboard->pollExternalChange();
     uint64_t ts = GetTickCount64();
     UINT elapse = m_tsLastMsg == -1 ? 0 : (ts - m_tsLastMsg);
     m_tsLastMsg = ts;
@@ -1955,7 +1961,10 @@ SClipboard* SConnection::getClipboard() {
 }
 
 bool SConnection::EmptyClipboard() {
-    return m_clipboard->emptyClipboard();
+    bool ret = m_clipboard->emptyClipboard();
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 bool SConnection::IsClipboardFormatAvailable(UINT format) {
@@ -1980,7 +1989,10 @@ HANDLE SConnection::GetClipboardData(UINT uFormat) {
 
 
 HANDLE SConnection::SetClipboardData(UINT uFormat, HANDLE hMem) {
-    return m_clipboard->setClipboardData(uFormat, hMem);
+    HANDLE ret = m_clipboard->setClipboardData(uFormat, hMem);
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 UINT SConnection::RegisterClipboardFormatA(LPCSTR pszName) {

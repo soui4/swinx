@@ -160,7 +160,7 @@ inline void initNamedObjectLock(GlobalMutex &mutex, int idx)
 | --- | --- | --- |
 | macOS | shared | 不支持通过 HWND 跨进程 `SendMessage`/`PostMessage`，但命名事件 / 互斥量 / 信号量仍可借助共享内存表跨进程同步；App Store 沙箱若禁止 `shm_open`，可显式改用 local |
 | iOS | local | Apple 移动端沙箱不保证跨进程共享内存与文件锁语义 |
-| wasm（Emscripten） | local | 单进程；65535 槽会在线性内存里占约 72MB |
+| wasm（Emscripten） | local | 单进程；句柄表直接占线性内存，旧默认 65535 槽曾占约 72MB，现默认 64 槽约 72KB |
 | FreeRTOS | local | 裸机没有共享内存与文件锁 |
 | Linux 桌面 | shared | 需要保留 `CreateEvent/OpenEvent` 等跨进程语义 |
 | Android / OHOS | local | App 按单进程使用；沙箱内共享内存/文件锁路径不可靠，进程内表也避免多进程组件之间互相命中同名对象 |
@@ -211,7 +211,7 @@ cmake -S . -B build_b -DSWINX_IPC_NAMESPACE=myapp-b
 
 ### 5.3 SWINX_HANDLE_TABLE_SIZE
 
-槽位数，留空表示使用平台默认值（进程内表 64，共享内存表 65535）：
+槽位数，留空表示使用平台默认值（进程内表 64，共享内存表 256）：
 
 ```bash
 # 单进程应用需要更多命名对象时调大，例如 1024 槽
@@ -223,10 +223,11 @@ cmake -S . -B build -DSWINX_HANDLE_TABLE_SIZE=1024
 | 槽位数 | 约占用 |
 | --- | --- |
 | 64（local 默认） | 72KB |
+| 256（shared 默认） | 288KB |
 | 1024 | 1.1MB |
-| 65535（shared 默认） | 72MB |
+| 65535（仅显式指定，旧 shared 默认） | 72MB |
 
-64 槽限制的是**同时存在的命名对象总数**（事件、互斥量、信号量、文件映射、定时器合计）；匿名对象不占槽位。
+默认槽位数（进程内表 64、共享内存表 256）限制的是**同时存在的命名对象总数**（事件、互斥量、信号量、文件映射、定时器合计）；匿名对象不占槽位。
 
 ### 5.4 确认当前构建的取值
 

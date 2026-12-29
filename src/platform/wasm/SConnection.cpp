@@ -18,6 +18,7 @@
  *     (framebuffer.h), whose present callback hands pixels to JS.
  */
 #include "SConnection.h"
+#include "SwinxUtils.h"
 #include "wndobj.h"
 #include "framebuffer.h"
 #include "lowmem.h"
@@ -259,6 +260,10 @@ void SClipboard::setBrowserText(const char *pszUtf8)
     if (it != m_data.end() && it->second)
         GlobalFree(it->second);
     m_data[CF_TEXT] = hA;
+    // 浏览器 paste 事件推入的是外部剪贴板内容，通知监听窗口。
+    // 注意上面调用的是 SClipboard::emptyClipboard()，不经过
+    // SConnection::EmptyClipboard，所以这里只通知一次，不会重复。
+    swinx_notify_clipboard_changed();
 }
 
 // 页面把浏览器剪贴板文本（'paste' 事件里的 clipboardData，同步可得）推进来。
@@ -2295,7 +2300,10 @@ SClipboard *SConnection::getClipboard()
 
 BOOL SConnection::EmptyClipboard()
 {
-    return m_clipboard->emptyClipboard();
+    BOOL ret = m_clipboard->emptyClipboard();
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 BOOL SConnection::IsClipboardFormatAvailable(UINT format)
@@ -2325,7 +2333,10 @@ HANDLE SConnection::GetClipboardData(UINT uFormat)
 
 HANDLE SConnection::SetClipboardData(UINT uFormat, HANDLE hMem)
 {
-    return m_clipboard->setClipboardData(uFormat, hMem);
+    HANDLE ret = m_clipboard->setClipboardData(uFormat, hMem);
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 void SConnection::EnableDragDrop(HWND, BOOL)

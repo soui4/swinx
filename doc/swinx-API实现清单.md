@@ -18,12 +18,12 @@
 
 | 分级 | 数量 |
 |---|---|
-| 实现 | 1006 |
+| 实现 | 1010 |
 | 简单实现 | 93 |
 | 部分实现 | 14 |
 | 空实现 / 语义桩 | 41 |
-| 未提供（仅声明） | 2 |
-| **合计（有定义）** | **1154** |
+| 未提供（仅声明） | 1 |
+| **合计（有定义）** | **1158** |
 
 ## 3. 模块分布
 
@@ -31,10 +31,10 @@
 |---|---|---|---|---|
 | 窗口、消息与用户界面（USER32 等价） | 200 | 8 | 0 | 6 |
 | 图形设备接口（GDI32 等价） | 169 | 31 | 2 | 6 |
-| 系统、文件、进程与线程（KERNEL32 等价） | 303 | 19 | 7 | 2 |
+| 系统、文件、进程与线程（KERNEL32 等价） | 306 | 19 | 7 | 2 |
 | COM / OLE（OLE32·OLEAUT32 等价） | 56 | 8 | 0 | 4 |
 | 通用控件、Shell 与公共对话框（COMCTL32·SHELL32·SHLWAPI 等价） | 81 | 18 | 4 | 2 |
-| 多媒体、资源及其它（WINMM·杂项） | 197 | 9 | 1 | 21 |
+| 多媒体、资源及其它（WINMM·杂项） | 198 | 9 | 1 | 21 |
 
 ## 4. 模块 API 明细
 
@@ -485,6 +485,7 @@
 | `AcquireSRWLockExclusive` | 实现 | src/platform/*/syncapi.cpp 等 2 处 |  |
 | `AcquireSRWLockShared` | 实现 | src/platform/*/syncapi.cpp 等 2 处 |  |
 | `ActivateKeyboardLayout` | 实现 | src/platform/*/sysapi.cpp 等 2 处 | 经 HKL 抽象暴露各平台键盘布局：Linux 走 XKB group、macOS 走 TIS、iOS/移动端只有唯一布局（OS 不允许 App 切换）。句柄 = 布局索引 + SWINX_HKL_BASE，与魔法值 HKL_PREV(0)/HKL_NEXT(1) 隔离 |
+| `AddClipboardFormatListener` | 实现 | src/platform/*/sysapi.cpp | 把 hWnd 登记到进程内监听表，剪贴板变化时 PostMessage(hwnd, WM_CLIPBOARDUPDATE)；X11 用 XFixes 监听 CLIPBOARD 所有权变化，Wayland 在 selection generation 变化时通知，其余平台在本地写入时通知；窗口销毁前应调用 RemoveClipboardFormatListener |
 | `CallMsgFilter` | 实现 | src/platform/*/msgpump.cpp |  |
 | `CancelWaitableTimer` | 实现 | src/platform/*/sysobjs.cpp |  |
 | `ChangeTimerQueueTimer` | 实现 | src/platform/*/sysobjs.cpp |  |
@@ -549,6 +550,7 @@
 | `GetAsyncKeyState` | 实现 | src/platform/*/msgpump.cpp |  |
 | `GetClipboardData` | 实现 | src/platform/*/sysapi.cpp 等 2 处 |  |
 | `GetClipboardOwner` | 实现 | src/platform/*/sysapi.cpp 等 2 处 |  |
+| `GetClipboardSequenceNumber` | 实现 | src/platform/*/sysapi.cpp | 进程内单调剪贴板变更序号（DWORD 自然回绕），由各平台后端在剪贴板所有权/内容变化时调用内部契约 swinx_notify_clipboard_changed() 推进；Windows 上直接用系统 GetClipboardSequenceNumber，非 Windows 上供业务层以统一 Win32 API 做变更检测 |
 | `GetCommandLineA` | 实现 | src/platform/*/sysapi.cpp |  |
 | `GetCommandLineW` | 实现 | src/platform/*/sysapi.cpp |  |
 | `GetComputerNameA` | 实现 | src/platform/*/sysapi.cpp |  |
@@ -714,6 +716,7 @@
 | `ReleaseSRWLockExclusive` | 实现 | src/platform/*/syncapi.cpp 等 2 处 |  |
 | `ReleaseSRWLockShared` | 实现 | src/platform/*/syncapi.cpp 等 2 处 |  |
 | `ReleaseSemaphore` | 实现 | src/platform/*/sysobjs.cpp 等 2 处 |  |
+| `RemoveClipboardFormatListener` | 实现 | src/platform/*/sysapi.cpp | 从监听表移除 hWnd；未登记过的窗口返回 FALSE，与 Win32 一致 |
 | `RemoveDirectoryA` | 实现 | src/platform/*/fileapi.cpp |  |
 | `RemoveDirectoryW` | 实现 | src/platform/*/fileapi.cpp |  |
 | `ResetEvent` | 实现 | src/platform/*/sysobjs.cpp 等 2 处 |  |
@@ -1120,6 +1123,7 @@
 | `SetSwinxLogCallback` | 实现 | src/log.cpp |  |
 | `SizeofResource` | 实现 | src/resapi.cpp |  |
 | `SwapBuffers` | 实现 | src/platform/*/wgl.cpp |  |
+| `SwinxNotifyClipboardChanged` | 实现 | src/platform/*/sysapi.cpp |  |
 | `UnregisterClassA` | 实现 | src/class.cpp |  |
 | `UnregisterClassW` | 实现 | src/class.cpp |  |
 | `VerQueryValueA` | 实现 | src/platform/*/version.cpp | 文本值转成 UTF-8 返回，长度是字节数（含结尾 0）；二进制值仍指向调用方的块。文本缓冲是 thread_local，有效期到本线程下一次 VerQueryValue |
@@ -1317,12 +1321,12 @@
 | `AccessibleObjectFromEvent` | 与 Win32 同路径：经 AccessibleObjectFromWindow（SendMessage WM_GETOBJECT）解析 (hwnd, idObject) 处对象，pvarChild 回带事件携带的 child id |
 | `OBJID_*` 常量 | 数值与 WinSDK 一致，但定义写法不同：WinSDK 的 `0xFFFFFFFCL` 在 LP64（Linux/macOS）上是 64 位正数，swinx 用 `((LONG)0xFFFFFFFC)` 显式收窄，保证 `(LONG)lParam == OBJID_CLIENT` 这类服务端判断在所有平台成立；`AccessibleObjectFromWindow` 发 WM_GETOBJECT 时按真实客户端行为对 OBJID 做符号扩展 |
 
-## 6. 仅声明、未提供实现的 API（2 个）
+## 6. 仅声明、未提供实现的 API（1 个）
 
 以下 API 在 `include/*.h` 中有声明，但 swinx **没有符号定义**。SOUI 当前源码未引用它们；若第三方代码引用将产生链接错误。
 
 ```
-CreateTextServices         
+CreateTextServices              
 ```
 
 ## 7. 平台注入接口（platform_api.h）

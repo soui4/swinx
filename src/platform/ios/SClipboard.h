@@ -106,8 +106,10 @@ public:
 	BOOL isCurrentClipboard(IDataObject * pDo);
 	BOOL setDataObject(IDataObject* pDo);
     void flushClipboard();
+    void pollExternalChange();
 
 private:
+	std::atomic<long> m_lastPasteboardChange;
 	HWND m_owner;
 	std::atomic<bool> m_bOpen;
 	BOOL m_bModified;

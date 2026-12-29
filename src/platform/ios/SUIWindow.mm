@@ -1783,3 +1783,57 @@ BOOL swinx_iosShellExecute(LPCSTR lpOperation, LPCSTR lpFile, LPCSTR lpParameter
 #pragma clang diagnostic pop
     }
 }
+
+// ---------------------------------------------------------------------------
+//  菜单跟踪钩子：实现 src/cmnctl32/menu.cpp 的三个 extern "C" 平台契约。
+//  与 macOS (cocoa/SNsWindow.mm) 的差异：
+//    macOS 用 NSEvent 全局监视补发 hover、并在点击菜单外时投递 WM_CANCELMODE；
+//    iOS 是触屏模型，没有 hover，本进程内点到菜单外由 SUIView.touchesBegan
+//    派发 WM_LBUTTONDOWN，再由 CMenu::RunMenu 的 WM_LBUTTONDOWN 分支退出菜单。
+//    但点击落到系统 UI（状态栏/通知中心/切后台）时本进程收不到触摸事件，
+//    menu.cpp:1741 的 !__APPLE__ 前台窗口检查又被跳过，若没有平台侧取消入口，
+//    TrackPopupMenu 的模态循环会一直悬挂。因此跟踪期间监听应用失去激活态通知，
+//    向菜单窗口投递 WM_CANCELMODE 结束菜单。
+// ---------------------------------------------------------------------------
+static HWND s_menuTrackOwner = NULL;
+static id s_menuResignObserver = nil;
+
+static void menuHandleResignActive(void)
+{
+    HWND owner = s_menuTrackOwner;
+    if (owner)
+        PostMessageA(owner, WM_CANCELMODE, 0, 0);
+}
+
+extern "C" void swinxBeginMenuTracking(HWND hMenu)
+{
+    s_menuTrackOwner = hMenu;
+    if (s_menuResignObserver)
+        return;
+    // 通知回调排在主队列，与 SConnection 消息泵同线程，PostMessageA 安全。
+    s_menuResignObserver = [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationWillResignActiveNotification
+        object:nil
+        queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *note) {
+            (void)note;
+            menuHandleResignActive();
+        }];
+}
+
+extern "C" void swinxEndMenuTracking(HWND hMenu)
+{
+    (void)hMenu;
+    if (s_menuResignObserver)
+    {
+        [[NSNotificationCenter defaultCenter] removeObserver:s_menuResignObserver];
+        s_menuResignObserver = nil;
+    }
+    s_menuTrackOwner = NULL;
+}
+
+extern "C" void swinxMenuPumpHover()
+{
+    // iOS 无鼠标 hover：touch 只在按下/移动时产生 WM_MOUSEMOVE，
+    // CMenu::RunMenu 的 WM_TIMER 分支已负责唤醒模态循环，无需补发。
+}

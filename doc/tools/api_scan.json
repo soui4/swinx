@@ -1,7 +1,7 @@
 {
  "_meta": {
-  "decl_total": 1155,
-  "defined_total": 1154,
+  "decl_total": 1159,
+  "defined_total": 1158,
   "no_def": [
    "CreateTextServices"
   ]
@@ -8576,6 +8576,11 @@
      "cmnctl32/menu.cpp",
      "impl",
      ""
+    ],
+    [
+     "cmnctl32/menu.cpp",
+     "impl",
+     ""
     ]
    ]
   },
@@ -8860,6 +8865,11 @@
    ],
    "agg": "impl",
    "site_classes": [
+    [
+     "cmnctl32/menu.cpp",
+     "impl",
+     ""
+    ],
     [
      "cmnctl32/menu.cpp",
      "impl",
@@ -10902,6 +10912,22 @@
      "platform_api.cpp",
      "impl",
      "简单getter/setter/拷贝"
+    ]
+   ]
+  },
+  "SwinxNotifyClipboardChanged": {
+   "headers": [
+    "platform_api.h"
+   ],
+   "files": [
+    "platform/common/sysapi.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "platform/common/sysapi.cpp",
+     "impl",
+     ""
     ]
    ]
   },
@@ -17011,6 +17037,54 @@
     ],
     [
      "platform/posix/sysapi.cpp",
+     "impl",
+     ""
+    ]
+   ]
+  },
+  "GetClipboardSequenceNumber": {
+   "headers": [
+    "sysapi.h"
+   ],
+   "files": [
+    "platform/common/sysapi.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "platform/common/sysapi.cpp",
+     "impl",
+     ""
+    ]
+   ]
+  },
+  "AddClipboardFormatListener": {
+   "headers": [
+    "sysapi.h"
+   ],
+   "files": [
+    "platform/common/sysapi.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "platform/common/sysapi.cpp",
+     "impl",
+     ""
+    ]
+   ]
+  },
+  "RemoveClipboardFormatListener": {
+   "headers": [
+    "sysapi.h"
+   ],
+   "files": [
+    "platform/common/sysapi.cpp"
+   ],
+   "agg": "impl",
+   "site_classes": [
+    [
+     "platform/common/sysapi.cpp",
      "impl",
      ""
     ]

@@ -127,4 +127,11 @@ inline int swinx_pick_file_deliver(int nSyncOk, LPCSTR lpszUtf8Path,
  * 这是内部契约，不进公共 include/ 声明面。 */
 void swinx_stop_sigchld_drain_thread(void);
 
+/* 剪贴板变更通知（内部契约，实现在 platform/common/sysapi.cpp）：
+ * 各平台后端在检测到剪贴板内容/所有权变化时调用一次。它单调推进
+ * GetClipboardSequenceNumber() 的序列号，并向所有通过
+ * AddClipboardFormatListener 注册的窗口 PostMessage(WM_CLIPBOARDUPDATE)。
+ * 这样业务层用纯 Win32 API 就能做剪贴板监控，不必依赖平台专属机制。 */
+void swinx_notify_clipboard_changed(void);
+
 #endif // _SWINX_UTILS_H_

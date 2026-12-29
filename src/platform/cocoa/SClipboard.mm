@@ -7,6 +7,7 @@
 #include "ctypes.h"
 #include "sysapi.h"
 #include "SNsDataObjectProxy.h"
+#include "SwinxUtils.h"
 #define kLogTag "SClipboard"
 #include "tostring.h"
 using namespace swinx;
@@ -287,8 +288,12 @@ HRESULT SMimeData::EnumFormatEtc(DWORD dwDirection,
 }
 
 SClipboard::SClipboard()
-    : m_owner(0), m_bOpen(FALSE), m_bModified(FALSE), m_doClip(NULL),
+    : m_lastPasteboardChange(0),
+      m_owner(0), m_bOpen(FALSE), m_bModified(FALSE), m_doClip(NULL),
       m_doExClip(NULL) {
+  @autoreleasepool {
+    m_lastPasteboardChange = [[NSPasteboard generalPasteboard] changeCount];
+  }
   m_doClip = new SMimeData();
 }
 
@@ -374,6 +379,19 @@ void SClipboard::flushClipboard() {
     m_doExClip = NULL;
   }
   m_doClip->flush();
+  // 本地写入已经通过 SConnection::EmptyClipboard / SetClipboardData 通知过，
+  // 同步基线避免 pollExternalChange 把它重复当成外部变化。
+  m_lastPasteboardChange = [[NSPasteboard generalPasteboard] changeCount];
+}
+
+void SClipboard::pollExternalChange() {
+  @autoreleasepool {
+    long change = [[NSPasteboard generalPasteboard] changeCount];
+    if (change != m_lastPasteboardChange) {
+      m_lastPasteboardChange = change;
+      swinx_notify_clipboard_changed();
+    }
+  }
 }
 
 bool SClipboard::hasFormat(UINT format) {

@@ -37,7 +37,10 @@
 #include <string.h>
 #include <wchar.h>
 
+#include <algorithm>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "SConnection.h"
 #include "SwinxUtils.h"
@@ -583,4 +586,82 @@ UINT WINAPI DragQueryFileW(_In_ HDROP hDrop, _In_ UINT iFile, _Out_writes_opt_(c
             lpszFile[convertedLen] = 0;
         return convertedLen;
     }
+}
+
+// ---- clipboard change monitoring (Win32 API surface) ----------------------
+// 序列号与监听窗口表是进程级状态，放在函数局部堆对象里且永不析构：
+// 退出期各 DSO 的析构顺序不可靠，若让静态对象析构后再有平台后端触发
+// swinx_notify_clipboard_changed()，就会碰到已销毁的 mutex / vector。
+namespace
+{
+    struct ClipboardMonitorState
+    {
+        std::mutex mutex;
+        DWORD sequence;
+        std::vector<HWND> listeners;
+
+        ClipboardMonitorState() : sequence(0) {}
+    };
+
+    ClipboardMonitorState *clipboardMonitorState()
+    {
+        static ClipboardMonitorState *state = new ClipboardMonitorState();
+        return state;
+    }
+}
+
+DWORD WINAPI GetClipboardSequenceNumber(VOID)
+{
+    ClipboardMonitorState *state = clipboardMonitorState();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    return state->sequence;
+}
+
+BOOL WINAPI AddClipboardFormatListener(_In_ HWND hWnd)
+{
+    if (!hWnd)
+        return FALSE;
+    ClipboardMonitorState *state = clipboardMonitorState();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (std::find(state->listeners.begin(), state->listeners.end(), hWnd) ==
+        state->listeners.end())
+        state->listeners.push_back(hWnd);
+    return TRUE;
+}
+
+BOOL WINAPI RemoveClipboardFormatListener(_In_ HWND hWnd)
+{
+    if (!hWnd)
+        return FALSE;
+    ClipboardMonitorState *state = clipboardMonitorState();
+    std::lock_guard<std::mutex> lock(state->mutex);
+    std::vector<HWND>::iterator it =
+        std::find(state->listeners.begin(), state->listeners.end(), hWnd);
+    if (it == state->listeners.end())
+        return FALSE;
+    state->listeners.erase(it);
+    return TRUE;
+}
+
+static void notify_clipboard_changed_impl(void)
+{
+    ClipboardMonitorState *state = clipboardMonitorState();
+    std::vector<HWND> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        ++state->sequence; // DWORD 自然回绕，与 Win32 一致
+        snapshot = state->listeners;
+    }
+    for (size_t i = 0; i < snapshot.size(); ++i)
+        PostMessage(snapshot[i], WM_CLIPBOARDUPDATE, 0, 0);
+}
+
+void swinx_notify_clipboard_changed(void)
+{
+    notify_clipboard_changed_impl();
+}
+
+extern "C" void SwinxNotifyClipboardChanged(void)
+{
+    notify_clipboard_changed_impl();
 }

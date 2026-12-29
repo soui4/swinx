@@ -28,6 +28,7 @@
 #include "SDragdrop.h"
 #include "gdi/cairo/FontFallback.h"
 #include "tostring.h"
+#include "SwinxUtils.h"
 #include "clsmgr.h"
 #include "wndobj.h"
 #include <fontconfig/fontconfig.h>
@@ -357,6 +358,15 @@ SConnection::SConnection(int screenNum)
     readXResources();
     initializeXFixes();
     atoms.Init(connection, screenNum);
+    // 监听 CLIPBOARD 所有权变化（外部程序复制/我们失去所有权），
+    // 使 AddClipboardFormatListener / GetClipboardSequenceNumber 在 X11 上生效。
+    if (hasXFixes())
+    {
+        xcb_xfixes_select_selection_input(connection, screen->root, atoms.CLIPBOARD,
+            XCB_XFIXES_SELECTION_EVENT_MASK_SET_SELECTION_OWNER |
+            XCB_XFIXES_SELECTION_EVENT_MASK_SELECTION_WINDOW_DESTROY |
+            XCB_XFIXES_SELECTION_EVENT_MASK_SELECTION_CLIENT_CLOSE);
+    }
     if (rgba_visual)
     { // get composited for screen
         char szAtom[50];
@@ -2947,6 +2957,15 @@ void SConnection::shiftQueuedMouseClientPos(HWND hWnd, int dx, int dy) const
 bool SConnection::pushEvent(xcb_generic_event_t *event)
 {
     uint8_t event_code = event->response_type & 0x7f;
+    if (hasXFixes() &&
+        event_code == (uint8_t)(xfixes_first_event + XCB_XFIXES_SELECTION_NOTIFY))
+    {
+        xcb_xfixes_selection_notify_event_t *e =
+            (xcb_xfixes_selection_notify_event_t *)event;
+        if (e->selection == atoms.CLIPBOARD)
+            swinx_notify_clipboard_changed();
+        return false;
+    }
     Msg *pMsg = nullptr;
     bool ret = false;
     switch (event_code)
@@ -2963,6 +2982,8 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         xcb_selection_clear_event_t *e2 = (xcb_selection_clear_event_t *)event;
         m_tsSelection = e2->time;
         m_clipboard->handleSelectionClear(e2);
+        if (e2->selection == atoms.CLIPBOARD)
+            swinx_notify_clipboard_changed();
         return false;
     }
     case XCB_SELECTION_NOTIFY:
@@ -3739,7 +3760,10 @@ void SConnection::GetWorkArea(HMONITOR hMonitor, RECT *prc) const
 
 BOOL SConnection::EmptyClipboard()
 {
-    return m_clipboard->emptyClipboard();
+    BOOL ret = m_clipboard->emptyClipboard();
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 BOOL SConnection::IsClipboardFormatAvailable(_In_ UINT format)
@@ -3771,7 +3795,10 @@ HANDLE SConnection::GetClipboardData(UINT uFormat)
 
 HANDLE SConnection::SetClipboardData(UINT uFormat, HANDLE hMem)
 {
-    return m_clipboard->setClipboardData(uFormat, hMem);
+    HANDLE ret = m_clipboard->setClipboardData(uFormat, hMem);
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 BOOL SConnection::IsDropTarget(HWND hWnd)

@@ -1066,7 +1066,7 @@ HANDLE SClipboard::getClipboardData(UINT fmt)
     }
     else
     {
-        HGLOBAL ret = GlobalAlloc(GMEM_MOVEABLE, buf->size() + bMockHdrop?sizeof(DROPFILES):0);
+        HGLOBAL ret = GlobalAlloc(GMEM_MOVEABLE, buf->size() + (bMockHdrop ? sizeof(DROPFILES) : 0));
         char * dst = (char*)GlobalLock(ret);
         if(bMockHdrop){
             DROPFILES * dropFiles = (DROPFILES *)dst;

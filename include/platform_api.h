@@ -149,6 +149,13 @@ extern "C"
     BOOL PlatformAPI_Init(struct PlatformAPI *api);
     void PlatformAPI_Deinit(void);
 
+    /* 宿主检测到系统剪贴板被本进程之外的程序修改时调用（例如 Android
+     * ClipboardManager.OnPrimaryClipChangedListener / OHOS 剪贴板变化回调）。
+     * 会推进 GetClipboardSequenceNumber() 并向所有通过
+     * AddClipboardFormatListener 注册的窗口 PostMessage(WM_CLIPBOARDUPDATE)，
+     * 使业务层可以用纯 Win32 API 监控外部剪贴板变化。 */
+    void SwinxNotifyClipboardChanged(void);
+
 #ifdef __cplusplus
 }
 #endif

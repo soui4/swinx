@@ -11,6 +11,9 @@ no_def = d["_meta"]["no_def"]
 # ---------------- 人工覆盖表：name -> (级别, 备注) ----------------
 # 级别: impl=完整实现 simple=简化实现 partial=部分实现 stub=空实现/语义桩
 OVERRIDES = {
+    "GetClipboardSequenceNumber": ("impl", "进程内单调剪贴板变更序号（DWORD 自然回绕），由各平台后端在剪贴板所有权/内容变化时调用内部契约 swinx_notify_clipboard_changed() 推进；Windows 上直接用系统 GetClipboardSequenceNumber，非 Windows 上供业务层以统一 Win32 API 做变更检测"),
+    "AddClipboardFormatListener": ("impl", "把 hWnd 登记到进程内监听表，剪贴板变化时 PostMessage(hwnd, WM_CLIPBOARDUPDATE)；X11 用 XFixes 监听 CLIPBOARD 所有权变化，Wayland 在 selection generation 变化时通知，其余平台在本地写入时通知；窗口销毁前应调用 RemoveClipboardFormatListener"),
+    "RemoveClipboardFormatListener": ("impl", "从监听表移除 hWnd；未登记过的窗口返回 FALSE，与 Win32 一致"),
     # ---- 原判 stub，实为有意义的简化行为 ----
     "GetACP":            ("simple", "恒返回 CP_UTF8，swinx 全线采用 UTF-8 口径"),
     "IsValidCodePage":   ("simple", "恒返回 TRUE（配合 UTF-8 口径）"),

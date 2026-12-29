@@ -20,6 +20,7 @@
 #include "framebuffer.h"
 #include "wlframewnd.h"
 #include "tostring.h"
+#include "SwinxUtils.h"
 #include "synhandle.h" // GetSynHandle(): 取 m_hQueueEvt 的 pipe fd
 #include <oleidl.h>
 #include <shlobj.h> // DROPFILES for CF_HDROP file drag
@@ -494,12 +495,14 @@ UINT SClipboard::FormatIdA(LPCSTR pszName)
 
 void SClipboard::syncSelection()
 {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     unsigned int gen = SwinxWlSelectionGeneration();
     if (gen == m_selGeneration)
         return;
     m_selGeneration = gen;
     if (SwinxWlSelectionOwned())
         return;                    // 是我们自己刚发布的，本地副本仍有效
+    swinx_notify_clipboard_changed();
     if (m_bOwnsSelection)
     {
         // 别的进程抢走了 selection：本地句柄与外部 IDataObject 都失效
@@ -1632,6 +1635,12 @@ DWORD SConnection::GetQueueStatus(UINT flags)
 void SConnection::updateMsgQueue(DWORD dwTimeout)
 {
     (void)dwTimeout;
+    // 主动按 wl selection 代次检测外部剪贴板变化，使
+    // AddClipboardFormatListener / WM_CLIPBOARDUPDATE 在 Wayland 上无需业务层
+    // 主动读剪贴板即可收到通知。放在获取 m_mutex 之前：syncSelection 可能
+    // PostMessage -> postMsg 再次锁定 m_mutex。
+    if (m_clipboard)
+        m_clipboard->pollExternalChange();
     if (m_bBlockTimer)
         return;
     uint64_t now = GetTickCount();
@@ -3666,7 +3675,10 @@ SClipboard *SConnection::getClipboard()
 
 BOOL SConnection::EmptyClipboard()
 {
-    return m_clipboard->emptyClipboard();
+    BOOL ret = m_clipboard->emptyClipboard();
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 BOOL SConnection::IsClipboardFormatAvailable(UINT format)
@@ -3696,7 +3708,10 @@ HANDLE SConnection::GetClipboardData(UINT uFormat)
 
 HANDLE SConnection::SetClipboardData(UINT uFormat, HANDLE hMem)
 {
-    return m_clipboard->setClipboardData(uFormat, hMem);
+    HANDLE ret = m_clipboard->setClipboardData(uFormat, hMem);
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 void SConnection::EnableDragDrop(HWND, BOOL)

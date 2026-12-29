@@ -123,6 +123,10 @@ public:
     // wl_data_source.send 的字节源（分块读取，直到返回 0）
     int readForSelection(const char *mime, void *buf, int cap);
 
+    // 按 wl selection 代次检测外部剪贴板变化；消息循环调用，
+    // 使 AddClipboardFormatListener / WM_CLIPBOARDUPDATE 在 Wayland 上生效。
+    void pollExternalChange() { syncSelection(); }
+
 private:
     std::recursive_mutex m_mutex;
     HWND m_hOwner;

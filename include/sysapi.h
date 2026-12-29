@@ -998,17 +998,23 @@ typedef LPOSVERSIONINFOEXA LPOSVERSIONINFOEX;
 
 #if (WINVER >= 0x0500)
 
-    // SWINX-NODEF-NOTE: 以下带 SWINX-NODEF 标记的声明在 swinx 中尚无实现，暂时注释；补齐实现后删除本行并去掉标记即可恢复原声明。
-    // SWINX-NODEF: WINUSERAPI
-    // SWINX-NODEF: DWORD
-    // SWINX-NODEF: WINAPI
-    // SWINX-NODEF: GetClipboardSequenceNumber(VOID);
+    WINUSERAPI
+    DWORD
+    WINAPI
+    GetClipboardSequenceNumber(VOID);
+
+    WINUSERAPI
+    BOOL WINAPI AddClipboardFormatListener(_In_ HWND hWnd);
+
+    WINUSERAPI
+    BOOL WINAPI RemoveClipboardFormatListener(_In_ HWND hWnd);
 
 #endif /* WINVER >= 0x0500 */
 
     WINUSERAPI
     HWND WINAPI GetClipboardOwner(VOID);
 
+    // SWINX-NODEF-NOTE: 以下带 SWINX-NODEF 标记的声明在 swinx 中尚无实现，暂时注释；补齐实现后删除本行并去掉标记即可恢复原声明。
     // SWINX-NODEF: WINUSERAPI
     // SWINX-NODEF: HWND WINAPI SetClipboardViewer(_In_ HWND hWndNewViewer);
 

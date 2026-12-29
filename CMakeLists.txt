@@ -152,16 +152,16 @@ message(STATUS "SWINX_IPC_NAMESPACE=${SWINX_IPC_NAMESPACE}")
 # ---- 全局句柄表槽位数（可选覆盖） ------------------------------------------
 # swinx 的全局句柄表（src/platform/posix/sysobjs.cpp 的 GLobalHandleTable）在源码里
 # 有两个平台默认值：进程内表（wasm / FreeRTOS / iOS / Android / OHOS）64 槽，共享内存表
-# （macOS / 桌面 Linux）65535 槽（见 src/sharedmem.h 的 SWINX_HANDLE_TABLE_SIZE）。
+# （macOS / 桌面 Linux）256 槽（见 src/sharedmem.h 的 SWINX_HANDLE_TABLE_SIZE）。
 # 这里给出构建期覆盖入口：
 #
 #   -DSWINX_HANDLE_TABLE_SIZE=2048
 #
 # 该数字直接等于一块内存：wasm 下每槽 sizeof(HandleData) = 1152B，64 槽约 72KB、
-# 65535 槽约 72MB（这就是 wasm-demo 之前凭空多占的内存）。不传时完全不定义该宏，
-# 走源码里的内置默认值。
+# 256 槽约 288KB（旧的 65535 槽约 72MB，曾让 wasm-demo 凭空多占内存）。不传时完全不
+# 定义该宏，走源码里的内置默认值。
 set(SWINX_HANDLE_TABLE_SIZE "" CACHE STRING
-    "swinx 全局句柄表槽位数（留空 = 平台默认：进程内表 64，共享内存表 65535）")
+    "swinx 全局句柄表槽位数（留空 = 平台默认：进程内表 64，共享内存表 256）")
 if(NOT "${SWINX_HANDLE_TABLE_SIZE}" STREQUAL "")
     if(NOT "${SWINX_HANDLE_TABLE_SIZE}" MATCHES "^[1-9][0-9]*$")
         message(FATAL_ERROR

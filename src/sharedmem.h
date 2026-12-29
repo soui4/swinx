@@ -437,14 +437,14 @@ class TSemRwLock : public ISemRwLock {
 #endif
 
 // 句柄表槽位数。两个平台档位的差别就是这一块的体积差：wasm 下每槽
-// sizeof(HandleData) = 1152B，64 槽约 72KB，而 65535 槽是 72MB。
+// sizeof(HandleData) = 1152B，64 槽约 72KB，而 256 槽是 72*4KB。
 // 需要更多命名对象（或更大/更小内存预算）时用 CMake 变量覆盖，不要改这里：
 //   -DSWINX_HANDLE_TABLE_SIZE=2048
 // 未定义（默认）时回落到上面的平台内置值。
 #if SWINX_LOCAL_HANDLE_TABLE
 #define SWINX_HANDLE_TABLE_SIZE_DEFAULT 64
 #else
-#define SWINX_HANDLE_TABLE_SIZE_DEFAULT 65535
+#define SWINX_HANDLE_TABLE_SIZE_DEFAULT 256
 #endif
 #ifndef SWINX_HANDLE_TABLE_SIZE
 #define SWINX_HANDLE_TABLE_SIZE SWINX_HANDLE_TABLE_SIZE_DEFAULT

@@ -295,6 +295,10 @@ extern "C"
 #define WM_PALETTECHANGED    0x0311
 #define WM_HOTKEY            0x0312
 
+#if (WINVER >= 0x0500)
+#define WM_CLIPBOARDUPDATE   0x031D
+#endif
+
 #define WM_PRINT       0x0317
 #define WM_PRINTCLIENT 0x0318
 

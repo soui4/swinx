@@ -265,7 +265,7 @@ enum
 {
     kKey_SharedMem = 0x00110207, // key for shared memory
     // 句柄表槽位数。默认值按平台分档（见 sharedmem.h）：
-    //   进程内表（wasm / FreeRTOS / iOS / Android / OHOS）64 槽，共享内存表（macOS / 桌面 Linux）65535 槽。
+    //   进程内表（wasm / FreeRTOS / iOS / Android / OHOS）64 槽，共享内存表（macOS / 桌面 Linux）256 槽。
     // 想在构建期调整就用 CMake 的 -DSWINX_HANDLE_TABLE_SIZE=<n>；
     // 这里的宏在未定义时回落到平台默认值，所以源码不需要分支。
     kGlobal_Handle_Size = SWINX_HANDLE_TABLE_SIZE,

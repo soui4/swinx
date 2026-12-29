@@ -13,6 +13,7 @@
  *     commitCanvas() blits dirty regions into the framebuffer (framebuffer.h).
  */
 #include "SConnection.h"
+#include "SwinxUtils.h"
 #include "input.h"
 #include "wndobj.h"
 #include "framebuffer.h"
@@ -2024,7 +2025,10 @@ SClipboard *SConnection::getClipboard()
 
 BOOL SConnection::EmptyClipboard()
 {
-    return m_clipboard->emptyClipboard();
+    BOOL ret = m_clipboard->emptyClipboard();
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 BOOL SConnection::IsClipboardFormatAvailable(UINT format)
@@ -2054,7 +2058,10 @@ HANDLE SConnection::GetClipboardData(UINT uFormat)
 
 HANDLE SConnection::SetClipboardData(UINT uFormat, HANDLE hMem)
 {
-    return m_clipboard->setClipboardData(uFormat, hMem);
+    HANDLE ret = m_clipboard->setClipboardData(uFormat, hMem);
+    if (ret)
+        swinx_notify_clipboard_changed();
+    return ret;
 }
 
 void SConnection::EnableDragDrop(HWND, BOOL)
