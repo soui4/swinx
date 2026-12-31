@@ -1067,6 +1067,27 @@ class ChildStatusMgr {
     {
     }
 
+    // 登记由 swinx CreateProcess 创建的子进程。SIGCHLD 排水线程只收
+    // m_pending 里的 pid，绝不 waitpid(-1)：否则会抢收应用/测试自行 fork
+    // 的子进程，令调用方自己的 waitpid(pid, ...) 得到 ECHILD。
+    void registerChild(pid_t pid)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_pending.insert(pid);
+    }
+
+    void unregisterChild(pid_t pid)
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_pending.erase(pid);
+    }
+
+    std::vector<pid_t> pendingPids()
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        return std::vector<pid_t>(m_pending.begin(), m_pending.end());
+    }
+
     void setPidCode(pid_t pid, int status)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
@@ -1094,6 +1115,7 @@ class ChildStatusMgr {
 
   private:
     std::map<pid_t, int> m_child_status;
+    std::set<pid_t> m_pending;
     std::mutex m_mutex;
 } s_child_status_mgr;
 
@@ -1112,7 +1134,7 @@ static bool s_sigchld_joinable = false;
 static void sigchld_handler(int signo __attribute__((unused)))
 {
     // 唤醒字节允许被合并甚至丢弃（管道满时 EAGAIN）：排水线程每次醒来
-    // 都会把 waitpid 清到无子进程可收，不会漏掉任何一次退出。
+    // 都会把已登记且已退出的子进程清一遍，不会漏掉任何一次退出。
     char b = 1;
     ssize_t nRet = write(s_sigchld_pipe[1], &b, 1);
     (void)nRet;
@@ -1134,18 +1156,35 @@ static void *sigchld_drain_thread(void * /*unused*/)
             break; // 退出流程已置停止标志：这一字节只用于唤醒本线程，不再碰全局句柄表
 
         // 普通上下文：可安全取 std::mutex / 句柄表写锁 / 分配内存。
-        // SIGCHLD 是合并型信号，循环收尸保证多个子进程退出一个不漏；
-        // 剩余唤醒字节会在下一轮 read 立即返回，waitpid 空转一次无害。
-        pid_t pid;
-        int status;
-        while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+        // 只收 swinx 自己登记的子进程（见 ChildStatusMgr::registerChild）：
+        // waitpid(-1) 会连应用/测试自行 fork 的子进程一起收走，与调用方
+        // 的 waitpid(pid, ...) 竞争，令对方拿到 ECHILD。未退出的登记项
+        // 留在 m_pending 里，等它退出时的 SIGCHLD 再唤醒本线程复查。
+        std::vector<pid_t> pids = s_child_status_mgr.pendingPids();
+        for (size_t i = 0; i < pids.size(); i++)
         {
-            s_child_status_mgr.setPidCode(pid, status);
-            char szName[100];
-            sprintf(szName, PROC_EVENT_FMT, pid);
-            HANDLE hEvent = CreateEventA(NULL, TRUE, FALSE, szName);
-            SetEvent(hEvent);
-            CloseHandle(hEvent);
+            pid_t pid = pids[i];
+            int status = 0;
+            pid_t r;
+            do
+            {
+                r = waitpid(pid, &status, WNOHANG);
+            } while (r == -1 && errno == EINTR);
+            if (r == pid)
+            {
+                s_child_status_mgr.setPidCode(pid, status);
+                s_child_status_mgr.unregisterChild(pid);
+                char szName[100];
+                sprintf(szName, PROC_EVENT_FMT, pid);
+                HANDLE hEvent = CreateEventA(NULL, TRUE, FALSE, szName);
+                SetEvent(hEvent);
+                CloseHandle(hEvent);
+            }
+            else if (r == -1 && errno == ECHILD)
+            {
+                // 已被外部代码收走，清理登记项，避免永久留在 m_pending 里
+                s_child_status_mgr.unregisterChild(pid);
+            }
         }
     }
     return nullptr;
@@ -1516,6 +1555,16 @@ BOOL WINAPI CreateProcessAsUserA(HANDLE hToken, LPCSTR lpApplicationName, LPSTR 
     else
     {
         close(fds[1]); // 父进程只读
+
+        // 登记新子进程并主动唤醒排水线程一次：SIGCHLD 可能早于登记到达、
+        // 其唤醒字节已被消费，这次写入保证 m_pending 一定会被扫描到。
+        s_child_status_mgr.registerChild(pid);
+        if (s_sigchld_pipe[1] >= 0)
+        {
+            char b = 1;
+            ssize_t nRet = write(s_sigchld_pipe[1], &b, 1);
+            (void)nRet;
+        }
 
         char szName[100];
         // must match the name the PARENT creates/signals after fork
