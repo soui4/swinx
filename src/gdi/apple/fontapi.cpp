@@ -326,21 +326,142 @@ static void ApplyWorldTransformToGlyphMetrics(HDC hdc, GLYPHMETRICS *gm)
     gm->gmCellIncX = (short)ceil(m.a * adv);
 }
 
+/* ------------------------------------------------------ GGO_NATIVE 轮廓 */
+
+/* FIXED：16.16 定点，round-to-nearest（与 Win32 GDI 的量化一致）。 */
+static DWORD NativeFixed(double v)
+{
+    double scaled = v * 65536.0;
+    if (scaled >= 2147483647.0)
+        scaled = 2147483647.0;
+    if (scaled <= -2147483648.0)
+        scaled = -2147483648.0;
+    return (DWORD)(LONG)(scaled >= 0 ? scaled + 0.5 : scaled - 0.5);
+}
+
+static void NativePushU16(std::vector<unsigned char> &b, WORD v)
+{
+    b.push_back((unsigned char)(v & 0xFF));
+    b.push_back((unsigned char)((v >> 8) & 0xFF));
+}
+
+static void NativePushU32(std::vector<unsigned char> &b, DWORD v)
+{
+    b.push_back((unsigned char)(v & 0xFF));
+    b.push_back((unsigned char)((v >> 8) & 0xFF));
+    b.push_back((unsigned char)((v >> 16) & 0xFF));
+    b.push_back((unsigned char)((v >> 24) & 0xFF));
+}
+
+static void NativePushPoint(std::vector<unsigned char> &b, double x, double y)
+{
+    NativePushU32(b, NativeFixed(x));
+    NativePushU32(b, NativeFixed(y));
+}
+
+/* CGPath（y-up 字形空间）→ TTPOLYGONHEADER 缓冲（y-down 设备空间，基线左下
+ * 为原点，与真实 GDI 的 GGO_NATIVE 一致）。轮廓隐式闭合回 pfxStart，不输出
+ * 显式收尾点。 */
+struct NativePathBuilder
+{
+    std::vector<unsigned char> contours;
+    std::vector<unsigned char> cur;
+    bool inContour;
+    double startX;
+    double startY; // y-down
+
+    NativePathBuilder() : inContour(false), startX(0), startY(0) {}
+
+    void BeginContour(double x, double y)
+    {
+        FlushContour();
+        inContour = true;
+        startX = x;
+        startY = y;
+        cur.clear();
+    }
+
+    void AddCurve(WORD type, const double *pts, int count)
+    {
+        if (!inContour)
+            return;
+        // TTPOLYCURVE 的 wType/cpfx 都是 WORD（记录头 4 字节），不是两个 DWORD。
+        NativePushU16(cur, type);
+        NativePushU16(cur, (WORD)count);
+        for (int i = 0; i < count; ++i)
+            NativePushPoint(cur, pts[i * 2], pts[i * 2 + 1]);
+    }
+
+    void FlushContour()
+    {
+        if (!inContour)
+            return;
+        NativePushU32(contours, (DWORD)(sizeof(TTPOLYGONHEADER) + cur.size()));
+        NativePushU32(contours, TT_POLYGON_TYPE);
+        NativePushPoint(contours, startX, startY);
+        contours.insert(contours.end(), cur.begin(), cur.end());
+        cur.clear();
+        inContour = false;
+    }
+};
+
+static void NativePathApplyCallback(void *info, const CGPathElement *e)
+{
+    NativePathBuilder *b = (NativePathBuilder *)info;
+    switch (e->type)
+    {
+    case kCGPathElementMoveToPoint:
+        b->BeginContour(e->points[0].x, -e->points[0].y);
+        break;
+    case kCGPathElementAddLineToPoint:
+    {
+        double pts[2] = { e->points[0].x, -e->points[0].y };
+        b->AddCurve(TT_PRIM_LINE, pts, 1);
+        break;
+    }
+    case kCGPathElementAddQuadCurveToPoint:
+    {
+        // QSPLINE 约定：最后一个点在曲线上，其余为控制点；单段二次贝塞尔
+        // = 控制点 + 终点（cpfx=2）。
+        double pts[4] = { e->points[0].x, -e->points[0].y,
+                          e->points[1].x, -e->points[1].y };
+        b->AddCurve(TT_PRIM_QSPLINE, pts, 2);
+        break;
+    }
+    case kCGPathElementAddCurveToPoint:
+    {
+        double pts[6] = { e->points[0].x, -e->points[0].y,
+                          e->points[1].x, -e->points[1].y,
+                          e->points[2].x, -e->points[2].y };
+        b->AddCurve(TT_PRIM_CSPLINE, pts, 3);
+        break;
+    }
+    case kCGPathElementCloseSubpath:
+    default:
+        break; // 隐式闭合，无需输出
+    }
+}
+
 DWORD WINAPI GetGlyphOutlineW(HDC hdc, UINT uChar, UINT fuFormat, LPGLYPHMETRICS lpgm, DWORD cjBuffer, LPVOID pvBuffer, CONST MAT2 *lpmat2)
 {
-    (void)cjBuffer;
-    (void)pvBuffer;
     (void)lpmat2;
     if (!hdc || !lpgm)
         return GDI_ERROR;
-    if ((fuFormat & ~(UINT)(GGO_GLYPH_INDEX | GGO_UNHINTED)) != GGO_METRICS)
-        return GDI_ERROR; // 只实现 GGO_METRICS（wkex 只用它）
+    const UINT fmt = fuFormat & ~(UINT)(GGO_GLYPH_INDEX | GGO_UNHINTED);
+    if (fmt != GGO_METRICS && fmt != GGO_NATIVE)
+        return GDI_ERROR;
 
     CTFontRef font = SwinxCreateCTFontFromDC(hdc);
     if (!font)
         return GDI_ERROR;
 
     CGGlyph gi = (fuFormat & GGO_GLYPH_INDEX) ? (CGGlyph)uChar : GlyphForCodePoint(font, (uint32_t)uChar);
+
+    // GGO_NATIVE：字形轮廓走 CTFontCreatePathForGlyph（TrueType/CFF 通用），
+    // 与绘制路径（CTLineDraw / AddGlyphsToCtxPath）同源，保证一致。
+    CGPathRef path = NULL;
+    if (fmt == GGO_NATIVE)
+        path = CTFontCreatePathForGlyph(font, gi, NULL);
 
     // CoreText 的 bounding rect 以基线原点给出（y 轴向上），origin 是左下角；
     // GDI 的 gmptGlyphOrigin 是黑盒左上角，所以纵坐标取 rect 的上边。
@@ -357,7 +478,27 @@ DWORD WINAPI GetGlyphOutlineW(HDC hdc, UINT uChar, UINT fuFormat, LPGLYPHMETRICS
     lpgm->gmCellIncX = (short)ceil(adv.width);
     lpgm->gmCellIncY = 0;
     ApplyWorldTransformToGlyphMetrics(hdc, lpgm);
-    return sizeof(GLYPHMETRICS);
+
+    if (fmt == GGO_METRICS)
+        return sizeof(GLYPHMETRICS);
+
+    // GGO_NATIVE：lpBuffer 里只放 TTPOLYGONHEADER 记录（度量走 lpgm），
+    // pvBuffer 为 NULL 时返回所需字节数，缓冲不够返回 GDI_ERROR。
+    NativePathBuilder builder;
+    if (path)
+    {
+        CGPathApply(path, &builder, NativePathApplyCallback);
+        builder.FlushContour();
+        CGPathRelease(path);
+    }
+    const DWORD needed = (DWORD)builder.contours.size();
+    if (!pvBuffer)
+        return needed;
+    if (cjBuffer < needed)
+        return GDI_ERROR;
+    if (needed)
+        memcpy(pvBuffer, &builder.contours[0], needed);
+    return needed;
 }
 
 DWORD WINAPI GetGlyphOutlineA(HDC hdc, UINT uChar, UINT fuFormat, LPGLYPHMETRICS lpgm, DWORD cjBuffer, LPVOID pvBuffer, CONST MAT2 *lpmat2)

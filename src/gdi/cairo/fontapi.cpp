@@ -13,6 +13,7 @@
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_OUTLINE_H
 #include FT_TRUETYPE_TABLES_H
 
 #include "sdc.h"
@@ -362,15 +363,129 @@ static void ApplyWorldTransformToGlyphMetrics(HDC hdc, GLYPHMETRICS *gm)
     gm->gmCellIncX = (short)ceil(m.xx * adv);
 }
 
+/* ------------------------------------------------------ GGO_NATIVE 轮廓 */
+
+/* FIXED：16.16 定点，round-to-nearest（与 Win32 GDI 的量化一致）。 */
+static DWORD NativeFixed(double v)
+{
+    double scaled = v * 65536.0;
+    if (scaled >= 2147483647.0)
+        scaled = 2147483647.0;
+    if (scaled <= -2147483648.0)
+        scaled = -2147483648.0;
+    return (DWORD)(LONG)(scaled >= 0 ? scaled + 0.5 : scaled - 0.5);
+}
+
+static void NativePushU16(std::vector<unsigned char> &b, WORD v)
+{
+    b.push_back((unsigned char)(v & 0xFF));
+    b.push_back((unsigned char)((v >> 8) & 0xFF));
+}
+
+static void NativePushU32(std::vector<unsigned char> &b, DWORD v)
+{
+    b.push_back((unsigned char)(v & 0xFF));
+    b.push_back((unsigned char)((v >> 8) & 0xFF));
+    b.push_back((unsigned char)((v >> 16) & 0xFF));
+    b.push_back((unsigned char)((v >> 24) & 0xFF));
+}
+
+static void NativePushPoint(std::vector<unsigned char> &b, double x, double y)
+{
+    NativePushU32(b, NativeFixed(x));
+    NativePushU32(b, NativeFixed(y));
+}
+
+/* FreeType 轮廓（y-up，26.6 定点）→ TTPOLYGONHEADER 缓冲（y-down 设备空间，
+ * 基线左下为原点，与真实 GDI 的 GGO_NATIVE 一致）。轮廓隐式闭合回 pfxStart。 */
+struct NativeOutlineBuilder
+{
+    std::vector<unsigned char> contours;
+    std::vector<unsigned char> cur;
+    bool inContour;
+    double startX;
+    double startY; // y-down
+
+    NativeOutlineBuilder() : inContour(false), startX(0), startY(0) {}
+
+    void BeginContour(double x, double y)
+    {
+        FlushContour();
+        inContour = true;
+        startX = x;
+        startY = y;
+        cur.clear();
+    }
+
+    void AddCurve(WORD type, const double *pts, int count)
+    {
+        if (!inContour)
+            return;
+        // TTPOLYCURVE 的 wType/cpfx 都是 WORD（记录头 4 字节），不是两个 DWORD。
+        NativePushU16(cur, type);
+        NativePushU16(cur, (WORD)count);
+        for (int i = 0; i < count; ++i)
+            NativePushPoint(cur, pts[i * 2], pts[i * 2 + 1]);
+    }
+
+    void FlushContour()
+    {
+        if (!inContour)
+            return;
+        NativePushU32(contours, (DWORD)(sizeof(TTPOLYGONHEADER) + cur.size()));
+        NativePushU32(contours, TT_POLYGON_TYPE);
+        NativePushPoint(contours, startX, startY);
+        contours.insert(contours.end(), cur.begin(), cur.end());
+        cur.clear();
+        inContour = false;
+    }
+};
+
+static int NativeMoveToFunc(const FT_Vector *to, void *user)
+{
+    NativeOutlineBuilder *b = (NativeOutlineBuilder *)user;
+    b->BeginContour((double)to->x / 64.0, -(double)to->y / 64.0);
+    return 0;
+}
+
+static int NativeLineToFunc(const FT_Vector *to, void *user)
+{
+    NativeOutlineBuilder *b = (NativeOutlineBuilder *)user;
+    double pts[2] = { (double)to->x / 64.0, -(double)to->y / 64.0 };
+    b->AddCurve(TT_PRIM_LINE, pts, 1);
+    return 0;
+}
+
+static int NativeConicToFunc(const FT_Vector *ctrl, const FT_Vector *to, void *user)
+{
+    NativeOutlineBuilder *b = (NativeOutlineBuilder *)user;
+    // QSPLINE 约定：最后一个点在曲线上，其余为控制点；单段二次贝塞尔
+    // = 控制点 + 终点（cpfx=2）。
+    double pts[4] = { (double)ctrl->x / 64.0, -(double)ctrl->y / 64.0,
+                      (double)to->x / 64.0, -(double)to->y / 64.0 };
+    b->AddCurve(TT_PRIM_QSPLINE, pts, 2);
+    return 0;
+}
+
+static int NativeCubicToFunc(const FT_Vector *c1, const FT_Vector *c2,
+                             const FT_Vector *to, void *user)
+{
+    NativeOutlineBuilder *b = (NativeOutlineBuilder *)user;
+    double pts[6] = { (double)c1->x / 64.0, -(double)c1->y / 64.0,
+                      (double)c2->x / 64.0, -(double)c2->y / 64.0,
+                      (double)to->x / 64.0, -(double)to->y / 64.0 };
+    b->AddCurve(TT_PRIM_CSPLINE, pts, 3);
+    return 0;
+}
+
 DWORD WINAPI GetGlyphOutlineW(HDC hdc, UINT uChar, UINT fuFormat, LPGLYPHMETRICS lpgm, DWORD cjBuffer, LPVOID pvBuffer, CONST MAT2 *lpmat2)
 {
-    (void)cjBuffer;
-    (void)pvBuffer;
     (void)lpmat2;
     if (!hdc || !lpgm)
         return GDI_ERROR;
-    if ((fuFormat & ~(UINT)(GGO_GLYPH_INDEX | GGO_UNHINTED)) != GGO_METRICS)
-        return GDI_ERROR; // 只实现 GGO_METRICS（wkex 只用它）
+    const UINT fmt = fuFormat & ~(UINT)(GGO_GLYPH_INDEX | GGO_UNHINTED);
+    if (fmt != GGO_METRICS && fmt != GGO_NATIVE)
+        return GDI_ERROR;
 
     std::lock_guard<std::mutex> lock(s_ftMutex);
     std::shared_ptr<ResolvedFont> rf = ResolveFontFromDcLocked(hdc);
@@ -390,7 +505,36 @@ DWORD WINAPI GetGlyphOutlineW(HDC hdc, UINT uChar, UINT fuFormat, LPGLYPHMETRICS
     lpgm->gmCellIncX = (short)ceil((double)m.horiAdvance / 64.0);
     lpgm->gmCellIncY = 0;
     ApplyWorldTransformToGlyphMetrics(hdc, lpgm);
-    return sizeof(GLYPHMETRICS);
+
+    if (fmt == GGO_METRICS)
+        return sizeof(GLYPHMETRICS);
+
+    // GGO_NATIVE：FT_Outline_Decompose 分解轮廓；lpBuffer 里只放
+    // TTPOLYGONHEADER 记录（度量走 lpgm），pvBuffer 为 NULL 时返回所需
+    // 字节数，缓冲不够返回 GDI_ERROR。
+    NativeOutlineBuilder builder;
+    const FT_Outline &outline = rf->face->glyph->outline;
+    if (outline.n_contours > 0)
+    {
+        const FT_Outline_Funcs funcs = {
+            NativeMoveToFunc,   // move_to
+            NativeLineToFunc,   // line_to
+            NativeConicToFunc,  // conic_to
+            NativeCubicToFunc,  // cubic_to
+            0,                  // shift
+            0                   // delta
+        };
+        FT_Outline_Decompose((FT_Outline *)&outline, &funcs, &builder);
+        builder.FlushContour();
+    }
+    const DWORD needed = (DWORD)builder.contours.size();
+    if (!pvBuffer)
+        return needed;
+    if (cjBuffer < needed)
+        return GDI_ERROR;
+    if (needed)
+        memcpy(pvBuffer, &builder.contours[0], needed);
+    return needed;
 }
 
 DWORD WINAPI GetGlyphOutlineA(HDC hdc, UINT uChar, UINT fuFormat, LPGLYPHMETRICS lpgm, DWORD cjBuffer, LPVOID pvBuffer, CONST MAT2 *lpmat2)
