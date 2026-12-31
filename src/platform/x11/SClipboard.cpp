@@ -859,6 +859,11 @@ void SClipboard::incrTransactionPeeker(xcb_generic_event_t *ge, bool &accepted)
         if (it != transactions->end())
         {
             it->second->updateIncrProperty(event, accepted);
+            // INCR 分块也是本端 xcb_change_property 排进输出队列的，同样
+            // 必须立刻 flush，否则大文本/图片每次分块都要等下一次无关
+            // X 请求才送出，跨进程粘贴会逐块卡顿甚至触发对端超时。
+            if (accepted)
+                m_conn->flush();
         }
     }
 }

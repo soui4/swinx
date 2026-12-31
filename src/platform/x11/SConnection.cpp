@@ -2975,6 +2975,11 @@ bool SConnection::pushEvent(xcb_generic_event_t *event)
         xcb_selection_request_event_t *e2 = (xcb_selection_request_event_t *)event;
         m_tsSelection = e2->time;
         m_clipboard->handleSelectionRequest(e2);
+        // SelectionNotify / 目标属性都是由本端 xcb 调用排进输出队列的，
+        // libxcb 不会自动写出。之前这里只发不 flush，请求方要等到本进程
+        // 下一次碰巧有其它 X 请求/绘制把缓冲带出去才能拿到数据，表现为
+        // 跨进程粘贴卡顿数秒（空闲窗口上甚至一直卡到下次鼠标/定时器事件）。
+        flush();
         return false;
     }
     case XCB_SELECTION_CLEAR:
