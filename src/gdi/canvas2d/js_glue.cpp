@@ -281,8 +281,14 @@ static void swxEnsureJs(void)
         };
         g.__swxSetCtx = function (id, c) { g.__swxCtx[id] = c; };
         /* COLORREF → CSS 颜色串。字节序与 C++ 的 GetRValue/GetGValue/GetBValue/
-         * GetAValue 一致：低字节是 R。alpha 为 0 视作不透明（GDI 的 COLORREF 没有
-         * alpha 位，RGB()/GetSysColor 给的高字节永远是 0）。 */
+         * GetAValue 一致：低字节是 R。高字节是 alpha：swinx 的 RGB(r,g,b) 宏固定
+         * 0xff、SOUI 的 RGBA()/SColor::toCOLORREF() 携带真实 alpha。
+         *   a===255 → #rrggbb 不透明实色
+         *   a===0   → rgba(r,g,b,0) 完全透明（如 XML 的 rgba(0,0,0,0%) 皮肤）
+         *   其余    → rgba(r,g,b,a/255)
+         * 历史上把 a===0 当成 Win32 GDI 的"不透明"约定，于是 0x00000000
+         * 被画成 #000000 实心黑，透明皮肤退化成黑块（菜单/工具栏黑底）。
+         * 这里按 RGBA 语义统一拦截；调用方须用 RGB() 给出不透明色。 */
         g.__swxColor = function (v) {
             v = v >>> 0;
             var s = g.__swxColorTab.get(v);
@@ -295,7 +301,7 @@ static void swxEnsureJs(void)
             var gg = (v >>> 8) & 255;
             var b = (v >>> 16) & 255;
             var a = (v >>> 24) & 255;
-            if (a === 0 || a === 255)
+            if (a === 255)
                 s = '#' + ((r | 256).toString(16).slice(1)) + ((gg | 256).toString(16).slice(1)) + ((b | 256).toString(16).slice(1));
             else
                 s = 'rgba(' + r + ',' + gg + ',' + b + ',' + (Math.round(a / 255 * 10000) / 10000) + ')';

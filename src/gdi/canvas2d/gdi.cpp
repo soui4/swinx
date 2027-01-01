@@ -292,6 +292,9 @@ static bool applyPen(HDC hdc, val &c, double x = 0, double y = 0, double w = 0, 
     GdiPen *p = (GdiPen *)GetGdiObjPtr(hdc->pen);
     if (!p || p->style == PS_NULL)
         return false;
+    /* alpha==0 的画笔完全透明：直接跳过线条状态设置与 stroke。 */
+    if (GetAValue(p->color) == 0)
+        return false;
     c.set(std::string("lineWidth"), cssLineWidth(hdc));
     /* 一律用 call<...>() 而不是 c["setLineDash"](...)：val::operator() 走的是
      * 「脱离接收者」的调用模式（生成的 JS 是 toValue(handle)(args)），DOM 方法
@@ -319,10 +322,14 @@ static bool applyPen(HDC hdc, val &c, double x = 0, double y = 0, double w = 0, 
         }
         else if (b && (b->style == BS_SOLID || b->style == BS_HATCHED))
         {
+            if (GetAValue(b->color) == 0)
+                return false;
             C2dStroke(hdc, b->color);
             return true;
         }
     }
+    if (GetAValue(p->color) == 0)
+        return false;
     C2dStroke(hdc, p->color);
     return true;
 }
@@ -420,6 +427,11 @@ static bool applyBrush(HDC hdc, val &c, double x, double y, double w, double h)
         return false;
     if (b->style == BS_SOLID || b->style == BS_HATCHED)
     {
+        /* 高字节 alpha==0 的实色画刷代表完全透明（SOUI 的 rgba(...,0%) 皮肤），
+         * 直接拦截：不设置 fillStyle 也不下发 fill，避免 source-in/copy 等复合
+         * 模式下透明填充仍改动像素，同时省掉一次 Canvas 调用。 */
+        if (GetAValue(b->color) == 0)
+            return false;
         C2dFill(hdc, b->color);
         return true;
     }
@@ -771,8 +783,8 @@ HDC__::HDC__(HWND _hwnd)
     this->ctxId = scratch.ctxId;
     this->surfW = 1;
     this->surfH = 1;
-    crText = 0;
-    crBk = 0x00FFFFFF;
+    crText = RGB(0, 0, 0);
+    crBk = RGB(255, 255, 255);
     pen = (HPEN)GetStockObject(BLACK_PEN);
     brush = (HBRUSH)GetStockObject(NULL_BRUSH);
     hfont = (HFONT)GetStockObject(SYSTEM_FONT);
@@ -1647,17 +1659,19 @@ extern "C" HGDIOBJ WINAPI GetStockObject(int i)
     static HFONT hSysFont = 0;
     switch (i)
     {
+    /* 库存不透明色一律用 RGB()（高字节 0xff）：本后端按 RGBA 语义把
+     * alpha==0 视为完全透明，裸 0 / 0xFFFFFF 会被误判为透明色。 */
     case NULL_BRUSH: /* HOLLOW_BRUSH == NULL_BRUSH，合并 */
-        if (!hNullBrush) hNullBrush = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(0)), ((GdiBrush *)GetGdiObjPtr(hNullBrush))->style = BS_NULL;
+        if (!hNullBrush) hNullBrush = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(RGB(0, 0, 0))), ((GdiBrush *)GetGdiObjPtr(hNullBrush))->style = BS_NULL;
         return hNullBrush;
-    case WHITE_BRUSH: if (!hWhiteBrush) hWhiteBrush = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(0xFFFFFF)); return hWhiteBrush;
-    case BLACK_BRUSH: if (!hBlackBrush) hBlackBrush = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(0)); return hBlackBrush;
-    case GRAY_BRUSH: if (!hGrayBrush) hGrayBrush = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(0x808080)); return hGrayBrush;
-    case LTGRAY_BRUSH: if (!hLtGray) hLtGray = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(0xC0C0C0)); return hLtGray;
-    case DKGRAY_BRUSH: if (!hDkGray) hDkGray = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(0x404040)); return hDkGray;
-    case NULL_PEN: if (!hNullPen) hNullPen = (HPEN)InitStockGdiObj(OBJ_PEN, makePen(PS_NULL, 0, 0)); return hNullPen;
-    case BLACK_PEN: if (!hBlackPen) hBlackPen = (HPEN)InitStockGdiObj(OBJ_PEN, makePen(PS_SOLID, 1, 0)); return hBlackPen;
-    case WHITE_PEN: if (!hWhitePen) hWhitePen = (HPEN)InitStockGdiObj(OBJ_PEN, makePen(PS_SOLID, 1, 0xFFFFFF)); return hWhitePen;
+    case WHITE_BRUSH: if (!hWhiteBrush) hWhiteBrush = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(RGB(255, 255, 255))); return hWhiteBrush;
+    case BLACK_BRUSH: if (!hBlackBrush) hBlackBrush = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(RGB(0, 0, 0))); return hBlackBrush;
+    case GRAY_BRUSH: if (!hGrayBrush) hGrayBrush = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(RGB(128, 128, 128))); return hGrayBrush;
+    case LTGRAY_BRUSH: if (!hLtGray) hLtGray = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(RGB(192, 192, 192))); return hLtGray;
+    case DKGRAY_BRUSH: if (!hDkGray) hDkGray = (HBRUSH)InitStockGdiObj(OBJ_BRUSH, makeSolidBrush(RGB(64, 64, 64))); return hDkGray;
+    case NULL_PEN: if (!hNullPen) hNullPen = (HPEN)InitStockGdiObj(OBJ_PEN, makePen(PS_NULL, 0, RGB(0, 0, 0))); return hNullPen;
+    case BLACK_PEN: if (!hBlackPen) hBlackPen = (HPEN)InitStockGdiObj(OBJ_PEN, makePen(PS_SOLID, 1, RGB(0, 0, 0))); return hBlackPen;
+    case WHITE_PEN: if (!hWhitePen) hWhitePen = (HPEN)InitStockGdiObj(OBJ_PEN, makePen(PS_SOLID, 1, RGB(255, 255, 255))); return hWhitePen;
     case SYSTEM_FONT:
     case DEFAULT_GUI_FONT:
     case ANSI_VAR_FONT:
@@ -1672,16 +1686,18 @@ extern "C" COLORREF WINAPI GetSysColor(int i)
 {
     switch (i)
     {
-    case COLOR_WINDOW: return 0x00FFFFFF;
-    case COLOR_BTNFACE: /* COLOR_3DFACE == COLOR_BTNFACE，合并 */ return 0x00F0F0F0;
+    /* 与 cairo/apple 后端一致：系统色一律经 RGB() 带 0xff alpha，
+     * 否则会被 wasm 的 RGBA 语义当成完全透明。 */
+    case COLOR_WINDOW: return RGB(255, 255, 255);
+    case COLOR_BTNFACE: /* COLOR_3DFACE == COLOR_BTNFACE，合并 */ return RGB(240, 240, 240);
     case COLOR_BTNTEXT:
-    case COLOR_WINDOWTEXT: return 0x00000000;
-    case COLOR_HIGHLIGHT: return 0x003169E0;
-    case COLOR_GRAYTEXT: return 0x00808080;
-    case COLOR_HOTLIGHT: return 0x00A630C0;
-    case COLOR_MENU: return 0x00FFFFFF;
-    case COLOR_SCROLLBAR: return 0x00C8C8C8;
-    default: return 0x00FFFFFF;
+    case COLOR_WINDOWTEXT: return RGB(0, 0, 0);
+    case COLOR_HIGHLIGHT: return RGB(0x31, 0x69, 0xE0);
+    case COLOR_GRAYTEXT: return RGB(128, 128, 128);
+    case COLOR_HOTLIGHT: return RGB(0xA6, 0x30, 0xC0);
+    case COLOR_MENU: return RGB(255, 255, 255);
+    case COLOR_SCROLLBAR: return RGB(200, 200, 200);
+    default: return RGB(255, 255, 255);
     }
 }
 extern "C" HBRUSH WINAPI GetSysColorBrush(int i) { return CreateSolidBrush(GetSysColor(i)); }
@@ -2151,7 +2167,9 @@ extern "C" int WINAPI FrameRect(HDC hDC, CONST RECT *lprc, HBRUSH hbr)
     // 仅描边（用画刷颜色）
     GdiBrush *b = hbr ? (GdiBrush *)GetGdiObjPtr(hbr) : nullptr;
     val &c = hDC->ctx;
-    COLORREF col = b ? b->color : 0;
+    COLORREF col = b ? b->color : RGB(0, 0, 0);
+    if (GetAValue(col) == 0)
+        return 0;
     C2dStroke(hDC, col);
     c.set(std::string("lineWidth"), 1.0);
     c.call<void>("setLineDash", val::array());
